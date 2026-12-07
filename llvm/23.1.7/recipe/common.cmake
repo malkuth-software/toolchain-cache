@@ -79,7 +79,9 @@ set(LLVM_DISTRIBUTION_COMPONENTS
 # MemProf, contextual profiling, GWP-ASan, scudo, rtsan, tysan, nsan.
 set(COMPILER_RT_BUILD_BUILTINS ON CACHE BOOL "")
 set(COMPILER_RT_BUILD_SANITIZERS ON CACHE BOOL "")
-set(COMPILER_RT_SANITIZERS_TO_BUILD "asan;lsan;tsan;ubsan_minimal" CACHE STRING "")
+# lsan comes with the sanitizer build: compiler-rt always adds lib/lsan when
+# COMPILER_RT_BUILD_SANITIZERS is on, and naming it here adds it twice.
+set(COMPILER_RT_SANITIZERS_TO_BUILD "asan;tsan;ubsan_minimal" CACHE STRING "")
 set(COMPILER_RT_BUILD_LIBFUZZER ON CACHE BOOL "")
 set(COMPILER_RT_BUILD_PROFILE ON CACHE BOOL "")
 foreach(_gf_part XRAY ORC MEMPROF CTX_PROFILE GWP_ASAN)
