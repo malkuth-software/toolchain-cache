@@ -61,17 +61,13 @@ turns) as it does today, and builds windows-arm64 itself once it has the disk.
   - Its reward: the runtime DLLs under the compiler become ours and carry our libc++ and libunwind
     patches. Worth it once the first recipe is published and proved; not before.
 
-## libclang: decision for the coordinator
+## No libclang
 
 libclang (the C API) links Clang's static libraries rather than libclang-cpp, so it is a second copy of
 Clang: 43 MB in Homebrew's build, 221 MB in the official one. Only template_harness's AST reader
-(`clang_ast_libclang.py`) uses it, and that reader has a JSON backend. The base packages leave it out.
-Options:
-
-1. **(recommended)** CI's AST-reader test step runs `HARNESS_AST_READER=json` with our packages. The
-   libclang backend stays for developer machines that have one (Homebrew, MSYS2).
-2. A separate `llvm-23.1.7-gf1-<host>-libclang` package (~45-50 MB), imported by the one job that
-   tests the libclang backend.
+(`clang_ast_libclang.py`) uses it, and that reader has a JSON backend. The packages leave it out, and
+CI's AST reader runs `HARNESS_AST_READER=json` (coordinator ruling, 2026-12-06). The libclang backend
+stays for developer machines that have one (Homebrew, MSYS2). There is no separate libclang package.
 
 ## CI import
 
