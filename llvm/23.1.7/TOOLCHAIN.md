@@ -1,0 +1,101 @@
+# llvm-23.1.7-gf1: our LLVM, one package per host
+
+LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and published here. Each host
+gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
+official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry no code of our own (owner Q8).
+
+## What is here
+
+| path | what |
+| --- | --- |
+| `series.toml` | the source tarball (SHA-256) and the nine patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
+| `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007 and 0008 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. All nine apply in order to llvmorg-23.1.7 (checked on the M4, 2026-12-06) |
+| `SHA256SUMS` | the tarball and every patch |
+| `recipe/common.cmake` | the shared CMake cache: AArch64 and X86 only; one shared libLLVM and libclang-cpp that every program, the Clang plugin and the LibTooling tools link; only the programs our builds and gates call; compiler-rt with our sanitizers, libFuzzer and profile; vendor `gf1` |
+| `recipe/macos.cmake`, `linux.cmake`, `windows-mingw.cmake` | one cache per host family |
+| `recipe/build.sh` | fetch, verify, patch, configure, `ninja distribution`, `install-distribution-stripped`, package, per host |
+| `recipe/package.py` | trims compiler-rt to the host's target and strips its debug information, adds licences and provenance, runs the **size gate** (fails over 350 MB and lists the largest files and directories), then writes `toolchain.json`, the deterministic `.tar.zst` and its `.sha256` |
+| `recipe/patchset.py` | the patch-set digest (source + patches + recipe), which every package's `toolchain.json` and the compiler identity carry |
+| `recipe/bootstrap-mingw.sh` | the second Windows recipe: a full llvm-mingw-style bootstrap |
+| `recipe/test_package.py` | the size gate, determinism and series checks (no toolchain needed) |
+
+Why the packages fit in 350 MB when LLVM's own archive is 12.4 GB unpacked: see the patch-set study's
+SIZE.md. In short, one shared libLLVM instead of a copy in every program, two backends instead of
+twenty, only the programs we call, no flang, MLIR, LLDB, BOLT or Polly, and nothing left over from BOLT.
+
+## Who builds what
+
+Nothing here runs in CI. A cut is built once per `gf<N>` and published as release `llvm-23.1.7-gf1`
+of this repository, with assets `llvm-23.1.7-gf1-<host>.tar.zst` and `.sha256`.
+
+| host package | built by | where | command | wall time (estimate) |
+| --- | --- | --- | --- | --- |
+| macos-arm64 | the integrator | the M4, SDK 15.x, macOS 14 floor | `recipe/build.sh macos` | ~25-35 min (the static build took 30; the dylib build links far less) |
+| linux-arm64-gnu, linux-x64-gnu | the integrator | the M4, colima, one `ubuntu:24.04` aarch64 container: arm64 native, then x64 cross-compiled against Debian multiarch `:amd64` packages with the arm64 build's table generators. The arm64 build makes compiler-rt for both machines | `recipe/build.sh linux gnu` | ~45 + ~40 min (16 GiB VM: `LINK_JOBS=2`) |
+| linux-arm64-musl, linux-x64-musl | the integrator | the M4, colima, one `alpine:3.24` aarch64 container (x64 sysroot by `apk --arch x86_64 --root`) | `recipe/build.sh linux musl` | ~45 + ~40 min |
+| windows-x64 | the Shadow | MSYS2 CLANG64, MSYS2's clang as bootstrap | `recipe/build.sh windows x64` | ~1-2 h |
+| windows-arm64 | the Shadow (for now) | cross from x64, against a sysroot unpacked from MSYS2's CLANGARM64 packages | `recipe/build.sh windows arm64` (after x64) | about the x64 time |
+| windows-arm64, native | RAVEN, once its disk grows (owner Q3) | MSYS2 CLANGARM64 | `recipe/build.sh windows arm64` in a CLANGARM64 shell | ~2-3 h on 4 vCPU |
+
+The colima VM needs about 70 GB free for one family (two build trees and the source). Delete the trees
+after packing (the default; `KEEP=1` keeps them). RAVEN proves the Windows packages (compile and test
+turns) as it does today, and builds windows-arm64 itself once it has the disk.
+
+## The Windows bootstrap
+
+- **First recipe (`build.sh windows`), publish this first.** MSYS2's own clang compiles the final
+  compiler, so MSYS2's version (23.1.6-4 today) no longer holds us back. The programs run on MSYS2's
+  `libc++.dll` and `libunwind.dll`, which go into the package beside them. The MSYS2 build environment
+  (cmake, ninja, ccache, python, nsis, git; template_harness `windows_toolchain.json`) stays as it is,
+  minus clang, lld and llvm-tools.
+- **Second recipe (`bootstrap-mingw.sh`), the full llvm-mingw-style bootstrap.** First a stage-1
+  clang+lld from the patched tree. Then a sysroot per machine built by stage 1: mingw-w64 headers, CRT
+  and winpthreads at a pinned release, plus compiler-rt builtins, libunwind, libc++abi and libc++ from
+  the patched tree. Then the package itself, compiled by stage 1 against that sysroot. No MSYS2 binary
+  is left in it.
+  - Cost: one more LLVM build per machine (stage 1, about half a full build) plus ~15 minutes of
+    runtimes, so about 1.5-2x the first recipe's wall time.
+  - It adds a mingw-w64 source pin (ZPL/MIT-style, with public-domain parts; its COPYING ships beside
+    LLVM's licences).
+  - It must not run before `MINGW_W64_SHA256` is pinned.
+  - Its reward: the runtime DLLs under the compiler become ours and carry our libc++ and libunwind
+    patches. Worth it once the first recipe is published and proved; not before.
+
+## libclang: decision for the coordinator
+
+libclang (the C API) links Clang's static libraries rather than libclang-cpp, so it is a second copy of
+Clang: 43 MB in Homebrew's build, 221 MB in the official one. Only template_harness's AST reader
+(`clang_ast_libclang.py`) uses it, and that reader has a JSON backend. The base packages leave it out.
+Options:
+
+1. **(recommended)** CI's AST-reader test step runs `HARNESS_AST_READER=json` with our packages. The
+   libclang backend stays for developer machines that have one (Homebrew, MSYS2).
+2. A separate `llvm-23.1.7-gf1-<host>-libclang` package (~45-50 MB), imported by the one job that
+   tests the libclang backend.
+
+## CI import
+
+template_harness `harness/toolchain.lock` gets a `[toolchain."<host>"]` table per host package:
+repository, tag, asset, sha256, bytes, release, vendor, patchset. These stay `PLACEHOLDER` until
+published, and the installers then take the old route.
+
+- **Linux:** `harness/pinned_toolchain.py` (used by `linux_llvm.py`) fetches, verifies and unpacks a
+  pinned package, then installs it as `/usr/lib/llvm-23` like the official archive. The linux-llvm
+  actions/cache keys on its SHA-256.
+- **macOS and Windows:** `pinned_toolchain.py path --host macos-arm64|windows-x64|windows-arm64` prints
+  the unpacked prefix for the job to put first on PATH, instead of Homebrew's `llvm@23` or MSYS2's
+  clang.
+
+The official-archive route (`[linux_llvm.*]`) stays only as the documented fallback until every Linux
+table is filled.
+
+## Status
+
+Nothing has been built. Checked so far:
+
+- the series applies in order to llvmorg-23.1.7 (M4);
+- the four CMake caches evaluate with their required arguments (M4, `cmake -C` on an empty project);
+- `patchset.py --check` passes;
+- `test_package.py` passes.
+
+The projected sizes in SIZE.md are projections, and the size gate is what holds the line.

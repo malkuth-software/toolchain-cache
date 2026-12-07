@@ -1,0 +1,133 @@
+# The gf1 patch series on llvmorg-23.1.7: applied in this order with
+# `git apply`, nothing else (recipe/build.sh). The patch-set digest
+# (recipe/patchset.py) covers the source tarball's SHA-256, every patch
+# file's SHA-256 in this order and every recipe file, so any change is a new
+# gf<N>; an asset is never replaced. Owner rulings, 2026-12-06
+# (work/refactor/DECISIONS.md, "LLVM patch-set study answers"): Q2 merged
+# fixes plus the open upstream PRs judged relevant; Q6 the name
+# llvm-23.1.7-gf<N>; Q7 one cut on 23.1.7, next base LLVM 25.
+schema = 1
+release = "23.1.7"
+vendor = "gf1"
+
+[source]
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz"
+sha256 = "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c"
+top = "llvm-project-23.1.7.src"
+
+[[patch]]
+file = "patches/0001-pr225055.patch"
+upstream = "llvm/llvm-project#225055"
+status = "open"
+commit = "8e20b08f7adac437163b761f5fceb9a7ae2353d1"
+title = "[lld-macho] Ignore symbols in empty sections for unwind info"
+why = "ld64.lld writes a second no-unwind entry for an empty __text; C++ exceptions abort (issues #216154, #224949); check_unwind_unique.py"
+components = ["lld-macho"]
+affects = ["macos-arm64"]
+changes_codegen = false
+backport = "clean"
+drop_when = "first release containing #225055"
+
+[[patch]]
+file = "patches/0002-pr233911.patch"
+upstream = "llvm/llvm-project#233911"
+status = "merged-main"
+commit = "83cbe76f112bd46455b9971e8bf2f926c654bef6"
+title = "[lld-macho] Error out on chained fixups straddling a page boundary"
+why = "chained-fixup correctness checks carried since lld-22.1.8-gf1"
+components = ["lld-macho"]
+affects = ["macos-arm64"]
+changes_codegen = false
+backport = "clean"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0003-pr234006.patch"
+upstream = "llvm/llvm-project#234006"
+status = "merged-main"
+commit = "3bd152ddbb6df45e0e07d6c9e9eb1573dcfd3dc6"
+title = "[lld-macho] Check the alignment of every chained fixup"
+why = "chained-fixup correctness checks carried since lld-22.1.8-gf1"
+components = ["lld-macho"]
+affects = ["macos-arm64"]
+changes_codegen = false
+backport = "clean (after 0002)"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0004-pr233895.patch"
+upstream = "llvm/llvm-project#233895"
+status = "merged-main"
+commit = "88d89008c958bb9c67bec9f882f61c408e44bf3f"
+title = "[lld/mac] Error out on too large chained fixups"
+why = "chained-fixup correctness checks carried since lld-22.1.8-gf1"
+components = ["lld-macho"]
+affects = ["macos-arm64"]
+changes_codegen = false
+backport = "clean (after 0003)"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0005-pr224466.patch"
+upstream = "llvm/llvm-project#224466"
+status = "merged-main"
+commit = "1ca4b1fd048ea5c2d4ad6d321b05c39f50a10e7e"
+title = "[lld][MachO] Keep coincident alt entries with their atom"
+why = "carried since lld-22.1.8-gf1"
+components = ["lld-macho"]
+affects = ["macos-arm64"]
+changes_codegen = false
+backport = "clean"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0006-pr238485.patch"
+upstream = "llvm/llvm-project#238485"
+status = "merged-main"
+commit = "0e4d82cd91a4125612bc32a345eb97925c21d316"
+title = "[lld-macho] Don't write chained fixups through misaligned pointers"
+why = "0003 writes chained-fixup next fields through 4-byte-aligned pointers (UB, UBSan buildbot)"
+components = ["lld-macho"]
+affects = ["macos-arm64"]
+changes_codegen = false
+backport = "manual: copy-in/copy-out applied to 23.1.7's writeChainedRebase, writeChainedBind and buildFixupChains (header in the file)"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0007-pr212297.patch"
+upstream = "llvm/llvm-project#212297"
+status = "merged-main"
+commit = "e2a6fc57b2aeefaf86c3c2a59607148335fc58e4"
+title = "[BasicAA] Fix miscompilation with setjmp/longjmp due to missing longjmp re-entry paths in alias analysis"
+why = "GVN/DSE delete live stores in setjmp callers; libpng/libjpeg in the Skia build use setjmp"
+components = ["llvm-analysis"]
+affects = ["macos-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"]
+changes_codegen = true
+backport = "clean"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0008-pr232823.patch"
+upstream = "llvm/llvm-project#232823"
+status = "merged-main"
+commit = "9e0927da900d595449ec21474d63e6de2f9db7cc"
+title = "[libunwind] Clear the signal frame state after compact unwind steps"
+why = "Linux links our libunwind statically; fail-fast traces walk out of signal handlers"
+components = ["libunwind"]
+affects = ["linux-x64", "linux-arm64", "macos-arm64"]
+changes_codegen = false
+backport = "clean"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0009-pr247844.patch"
+upstream = "llvm/llvm-project#247844"
+status = "merged-main"
+commit = "173a8672c0ea1d35862503bd95a979bb1a95e7d5"
+title = "[aarch64][win] Preserve Rust panic payload across Windows catchret expansion"
+why = "windows-arm64 CATCHRET clobbers x0 before the payload store; our __CxxFrameHandler3 drives these funclets"
+components = ["llvm-aarch64"]
+affects = ["windows-arm64"]
+changes_codegen = true
+backport = "manual: the removed CATCHRET expansion has 23.1.7's form (header in the file)"
+drop_when = "LLVM 24"

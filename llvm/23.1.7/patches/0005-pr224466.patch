@@ -1,0 +1,185 @@
+From 1ca4b1fd048ea5c2d4ad6d321b05c39f50a10e7e Mon Sep 17 00:00:00 2001
+From: Kyungwoo Lee <kyulee@meta.com>
+Date: Fri, 18 Sep 2026 10:01:00 -0700
+Subject: [PATCH] [lld][MachO] Keep coincident alt entries with their atom
+ (#224466)
+
+When an N_ALT_ENTRY precedes a regular symbol at the same address, LLD
+attached it one past the end of the preceding atom. This could misdirect
+references after atom reordering and suppress valid ICF.
+
+```
+  _previous:
+    ret
+
+  .alt_entry target.alt
+  target.alt:
+  .globl _target
+  _target:
+    mov w0, #42
+    ret
+
+  _main:
+    b target.alt
+```
+
+Mach-O records the local target.alt before the external _target at the
+same address. LLD previously attached target.alt to the preceding atom
+before _target created a new atom:
+```
+  old: [_previous ... target.alt] [_target ...] [_main ...]
+  new: [_previous ...] [target.alt, _target ...] [_main ...]
+```
+
+The fix examines the complete equal-address group: a regular symbol
+makes that address an atom boundary for every coincident symbol, while
+alt-only groups keep their interior-entry behavior.
+Detecting the group in place rather than sorting regular symbols first
+preserves symbol order, so the ordinary symbol keeps the body size and
+the alt entry stays a zero-sized alias, matching ld-prime; it also
+avoids conflicting with the existing extern-weak same-address tiebreak.
+---
+ lld/MachO/InputFiles.cpp              | 23 +++++++-
+ lld/test/MachO/coincident-alt-entry.s | 83 +++++++++++++++++++++++++++
+ 2 files changed, 103 insertions(+), 3 deletions(-)
+ create mode 100644 lld/test/MachO/coincident-alt-entry.s
+
+diff --git a/lld/MachO/InputFiles.cpp b/lld/MachO/InputFiles.cpp
+index 8faac4b0614a55..abf7cf4e01b62d 100644
+--- a/lld/MachO/InputFiles.cpp
++++ b/lld/MachO/InputFiles.cpp
+@@ -909,9 +909,23 @@ void ObjFile::parseSymbols(ArrayRef<typename LP::section> sectionHeaders,
+         return !(nList[lhs].n_desc & N_WEAK_DEF) && (nList[rhs].n_desc & N_WEAK_DEF);
+       return nList[lhs].n_value < nList[rhs].n_value;
+     });
++    size_t sameAddrGroupIdx = 0;
++    bool sameAddrHasRegularSymbol = false;
+     for (size_t j = 0; j < symbolIndices.size(); ++j) {
+       const uint32_t symIndex = symbolIndices[j];
+       const NList &sym = nList[symIndex];
++      // An ordinary symbol establishes an atom boundary for every symbol at
++      // its address, even when a local alt entry precedes it in the nlist.
++      if (j == sameAddrGroupIdx) {
++        sameAddrHasRegularSymbol = false;
++        while (sameAddrGroupIdx < symbolIndices.size()) {
++          const NList &sameAddrSym = nList[symbolIndices[sameAddrGroupIdx]];
++          if (sameAddrSym.n_value != sym.n_value)
++            break;
++          sameAddrHasRegularSymbol |= !(sameAddrSym.n_desc & N_ALT_ENTRY);
++          ++sameAddrGroupIdx;
++        }
++      }
+       StringRef name = getSymName(sym);
+       Subsection &subsec = subsections.back();
+       InputSection *isec = subsec.isec;
+@@ -922,15 +936,18 @@ void ObjFile::parseSymbols(ArrayRef<typename LP::section> sectionHeaders,
+           j + 1 < symbolIndices.size()
+               ? nList[symbolIndices[j + 1]].n_value - sym.n_value
+               : isec->data.size() - symbolOffset;
++      const bool isInteriorAltEntry =
++          (sym.n_desc & N_ALT_ENTRY) && !sameAddrHasRegularSymbol;
+       // There are 4 cases where we do not need to create a new subsection:
+       //   1. If the input file does not use subsections-via-symbols.
+       //   2. Multiple symbols at the same address only induce one subsection.
+       //      (The symbolOffset == 0 check covers both this case as well as
+       //      the first loop iteration.)
+-      //   3. Alternative entry points do not induce new subsections.
++      //   3. Alternative entry points without a coincident ordinary symbol do
++      //      not induce new subsections.
+       //   4. If we have a literal section (e.g. __cstring and __literal4).
+-      if (!subsectionsViaSymbols || symbolOffset == 0 ||
+-          sym.n_desc & N_ALT_ENTRY || !isa<ConcatInputSection>(isec)) {
++      if (!subsectionsViaSymbols || symbolOffset == 0 || isInteriorAltEntry ||
++          !isa<ConcatInputSection>(isec)) {
+         isec->hasAltEntry = symbolOffset != 0;
+         symbols[symIndex] = createDefined(sym, name, isec, symbolOffset,
+                                           symbolSize, forceHidden);
+diff --git a/lld/test/MachO/coincident-alt-entry.s b/lld/test/MachO/coincident-alt-entry.s
+new file mode 100644
+index 00000000000000..4cd1ca88e707e2
+--- /dev/null
++++ b/lld/test/MachO/coincident-alt-entry.s
+@@ -0,0 +1,83 @@
++# REQUIRES: aarch64
++
++## A coincident alt entry belongs to the atom started by the ordinary symbol
++## at the same address, even when the local alt entry precedes the external
++## symbol in the Mach-O symbol table.
++
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-darwin %t/input.s -o %t/input.o
++# RUN: %lld -arch arm64 -dylib -platform_version macos 13.0 13.0 \
++# RUN:   -order_file %t/order.txt -map %t/map %t/input.o -o %t/out
++# RUN: llvm-objdump --syms %t/out | FileCheck %s --check-prefix=SYMS
++# RUN: llvm-objdump -d --no-show-raw-insn %t/out | \
++# RUN:   FileCheck %s --check-prefix=DIS
++# RUN: FileCheck %s --check-prefix=MAP --input-file=%t/map
++# RUN: %lld -arch arm64 -dylib -platform_version macos 13.0 13.0 \
++# RUN:   --icf=all %t/input.o -o %t/icf-out
++# RUN: llvm-objdump --syms %t/icf-out | FileCheck %s --check-prefix=ICF
++
++# SYMS-DAG: [[TARGET:[0-9a-f]+]] l     F __TEXT,__text target.alt
++# SYMS-DAG: [[TARGET]] g     F __TEXT,__text _target
++
++# DIS-LABEL: <{{(_target|target[.]alt)}}>:
++# DIS:         mov
++# DIS:         ret
++# DIS-LABEL: <_main>:
++# DIS-NEXT:    b {{.*}} <{{(_target|target[.]alt)}}>
++# DIS-LABEL: <_previous>:
++# DIS-NEXT:    ret
++
++## Listing interior.alt before its atom's defining symbol must move the whole
++## atom. If the alt entry split the atom, these labels would appear reversed.
++# DIS-LABEL: <_interior_owner>:
++# DIS:         mov
++# DIS-LABEL: <interior.alt>:
++# DIS-NEXT:    ret
++
++## The ordinary symbol carries the body size; the coincident alt entry is a
++## zero-sized alias.
++# MAP:      0x[[TARGET_ADDR:[0-9A-F]+]]	0x00000000	{{.*}} target.alt
++# MAP-NEXT: 0x[[TARGET_ADDR]]	0x00000008	{{.*}} _target
++
++## The coincident alt entry must not mark _previous as containing an interior
++## alt entry, so _previous remains eligible to fold with _fold_candidate.
++# ICF-DAG: [[FOLD:[0-9a-f]+]] l     F __TEXT,__text _previous
++# ICF-DAG: [[FOLD]] l     F __TEXT,__text _fold_candidate
++
++#--- order.txt
++_target
++_main
++_previous
++interior.alt
++_interior_owner
++
++#--- input.s
++.subsections_via_symbols
++.text
++
++.p2align 2
++## Put the coincident symbols at a nonzero section offset. At offset zero,
++## symbolOffset == 0 would bypass the behavior under test.
++_previous:
++  ret
++
++.alt_entry target.alt
++target.alt:
++.globl _target
++_target:
++  mov w0, #42
++  ret
++
++.globl _main
++_main:
++  b target.alt
++
++.globl _interior_owner
++_interior_owner:
++  mov w0, #7
++.alt_entry interior.alt
++interior.alt:
++  ret
++
++_fold_candidate:
++  ret

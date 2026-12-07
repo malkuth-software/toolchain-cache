@@ -1,0 +1,89 @@
+From 83cbe76f112bd46455b9971e8bf2f926c654bef6 Mon Sep 17 00:00:00 2001
+From: Nico Weber <thakis@chromium.org>
+Date: Tue, 20 Oct 2026 21:28:17 -0400
+Subject: [PATCH] [lld-macho] Error out on chained fixups straddling a page
+ boundary (#233911)
+
+These don't get relocated by dyld, leading to mislinks.
+
+Fixes #233906.
+---
+ lld/MachO/SyntheticSections.cpp               | 17 ++++++++--
+ lld/test/MachO/chained-fixups-page-boundary.s | 32 +++++++++++++++++++
+ 2 files changed, 46 insertions(+), 3 deletions(-)
+ create mode 100644 lld/test/MachO/chained-fixups-page-boundary.s
+
+diff --git a/lld/MachO/SyntheticSections.cpp b/lld/MachO/SyntheticSections.cpp
+index cc7aaa2c7ee9fe..28f612317cb453 100644
+--- a/lld/MachO/SyntheticSections.cpp
++++ b/lld/MachO/SyntheticSections.cpp
+@@ -2547,9 +2547,21 @@ void ChainedFixupsSection::finalizeContents() {
+   else
+     importFormat = DYLD_CHAINED_IMPORT;
+ 
+-  for (Location &loc : locations)
+-    loc.offset =
++  const uint64_t pageSize = target->getPageSize();
++  for (Location &loc : locations) {
++    uint64_t offset =
+         loc.isec->parent->getSegmentOffset() + loc.isec->getOffset(loc.offset);
++    if (offset % pageSize + target->wordSize > pageSize) {
++      std::string msg = loc.isec->getLocation(loc.offset) +
++                        ": fixup straddles page boundary; stop packing structs "
++                        "containing pointers or link with -no_fixup_chains";
++      std::string src = loc.isec->getSourceLocation(loc.offset);
++      if (!src.empty())
++        msg += "\n>>> defined at " + src;
++      error(msg);
++    }
++    loc.offset = offset;
++  }
+ 
+   llvm::sort(locations, [](const Location &a, const Location &b) {
+     const OutputSegment *segA = a.isec->parent->parent;
+@@ -2563,7 +2575,6 @@ void ChainedFixupsSection::finalizeContents() {
+     return a.isec->parent->parent == b.isec->parent->parent;
+   };
+ 
+-  const uint64_t pageSize = target->getPageSize();
+   for (size_t i = 0, count = locations.size(); i < count;) {
+     const Location &firstLoc = locations[i];
+     fixupSegments.emplace_back(firstLoc.isec->parent->parent);
+diff --git a/lld/test/MachO/chained-fixups-page-boundary.s b/lld/test/MachO/chained-fixups-page-boundary.s
+new file mode 100644
+index 00000000000000..7fc4b941eba6a4
+--- /dev/null
++++ b/lld/test/MachO/chained-fixups-page-boundary.s
+@@ -0,0 +1,32 @@
++# REQUIRES: x86
++# RUN: rm -rf %t; split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=x86_64-apple-darwin %t/ok.s -o %t/ok.o
++# RUN: llvm-mc -filetype=obj -triple=x86_64-apple-darwin %t/straddle.s -o %t/straddle.o
++
++## A pointer that ends exactly at a page boundary is fine.
++# RUN: %lld -dylib -fixup_chains -o %t/ok %t/ok.o
++# RUN: llvm-objdump --macho --chained-fixups %t/ok | FileCheck %s
++# CHECK:      chained starts in segment 1 (__DATA)
++# CHECK:        page_start[0] = 4088
++
++## Chained fixups can't encode pointers straddling page boundaries.
++# RUN: not %lld -dylib -fixup_chains -o %t/straddle %t/straddle.o 2>&1 \
++# RUN:     | FileCheck --check-prefix=ERR %s
++# ERR: error: {{.*}}straddle.o:(symbol _p+0x0): fixup straddles page boundary; stop packing structs containing pointers or link with -no_fixup_chains
++
++## ...but it works without chained fixups.
++# RUN: %lld -dylib -no_fixup_chains -o %t/straddle %t/straddle.o
++
++#--- ok.s
++.data
++.p2align 12
++.space 0xff8
++_p:
++  .quad _p
++
++#--- straddle.s
++.data
++.p2align 12
++.space 0xffc
++_p:
++  .quad _p
