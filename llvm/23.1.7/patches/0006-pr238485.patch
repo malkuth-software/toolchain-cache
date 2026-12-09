@@ -1,0 +1,112 @@
+Manual backport to llvmorg-23.1.7 of llvm/llvm-project#238485
+(upstream commit 0e4d82cd91a4125612bc32a345eb97925c21d316,
+"[lld-macho] Don't write chained fixups through misaligned pointers").
+Resolved: 23.1.7's writeChainedRebase/writeChainedBind have no arm64e
+branch and Writer::buildFixupChains writes the next field in one
+statement; the same copy-in/copy-out was applied to those forms. The
+upstream test change applied unchanged. Checked: applies after 0001-0005.
+
+diff --git a/lld/MachO/SyntheticSections.cpp b/lld/MachO/SyntheticSections.cpp
+index ecbbd10..9c63383 100644
+--- a/lld/MachO/SyntheticSections.cpp
++++ b/lld/MachO/SyntheticSections.cpp
+@@ -346,16 +346,19 @@ void NonLazyPointerSectionBase::addEntry(Symbol *sym) {
+ void macho::writeChainedRebase(uint8_t *buf, uint64_t targetVA) {
+   assert(config->emitChainedFixups);
+   assert(target->wordSize == 8 && "Only 64-bit platforms are supported");
+-  auto *rebase = reinterpret_cast<dyld_chained_ptr_64_rebase *>(buf);
+-  rebase->target = targetVA & 0xf'ffff'ffff;
+-  rebase->high8 = (targetVA >> 56);
+-  rebase->reserved = 0;
+-  rebase->next = 0;
+-  rebase->bind = 0;
++  // DYLD_CHAINED_PTR_64 fixups only need to be 4-byte aligned, so build the
++  // pointer here and copy it out.
++  dyld_chained_ptr_64_rebase rebase;
++  rebase.target = targetVA & 0xf'ffff'ffff;
++  rebase.high8 = (targetVA >> 56);
++  rebase.reserved = 0;
++  rebase.next = 0;
++  rebase.bind = 0;
++  memcpy(buf, &rebase, sizeof(rebase));
+ 
+   // The fixup format places a 64 GiB limit on the output's size.
+   // Should we handle this gracefully?
+-  uint64_t encodedVA = rebase->target | ((uint64_t)rebase->high8 << 56);
++  uint64_t encodedVA = rebase.target | ((uint64_t)rebase.high8 << 56);
+   if (encodedVA != targetVA)
+     error("rebase target address 0x" + Twine::utohexstr(targetVA) +
+           " does not fit into chained fixup. Re-link with -no_fixup_chains");
+@@ -364,13 +367,15 @@ void macho::writeChainedRebase(uint8_t *buf, uint64_t targetVA) {
+ static void writeChainedBind(uint8_t *buf, const Symbol *sym, int64_t addend) {
+   assert(config->emitChainedFixups);
+   assert(target->wordSize == 8 && "Only 64-bit platforms are supported");
+-  auto *bind = reinterpret_cast<dyld_chained_ptr_64_bind *>(buf);
++  // See writeChainedRebase() for why this is copied out.
++  dyld_chained_ptr_64_bind bind;
+   auto [ordinal, inlineAddend] = in.chainedFixups->getBinding(sym, addend);
+-  bind->ordinal = ordinal;
+-  bind->addend = inlineAddend;
+-  bind->reserved = 0;
+-  bind->next = 0;
+-  bind->bind = 1;
++  bind.ordinal = ordinal;
++  bind.addend = inlineAddend;
++  bind.reserved = 0;
++  bind.next = 0;
++  bind.bind = 1;
++  memcpy(buf, &bind, sizeof(bind));
+ }
+ 
+ void macho::writeChainedFixup(uint8_t *buf, const Symbol *sym, int64_t addend) {
+diff --git a/lld/MachO/Writer.cpp b/lld/MachO/Writer.cpp
+index cb00d69..14f6e6d 100644
+--- a/lld/MachO/Writer.cpp
++++ b/lld/MachO/Writer.cpp
+@@ -1280,8 +1280,11 @@ void Writer::buildFixupChains() {
+       }
+ 
+       // The "next" field is in the same location for bind and rebase entries.
+-      reinterpret_cast<dyld_chained_ptr_64_bind *>(buf + loc[i - 1].offset)
+-          ->next = offset / ChainedFixupsSection::chainStride;
++      // These fixups may be only 4-byte aligned.
++      dyld_chained_ptr_64_bind entry;
++      memcpy(&entry, buf + loc[i - 1].offset, sizeof(entry));
++      entry.next = offset / ChainedFixupsSection::chainStride;
++      memcpy(buf + loc[i - 1].offset, &entry, sizeof(entry));
+       ++i;
+     }
+   }
+diff --git a/lld/test/MachO/chained-fixups-alignment.s b/lld/test/MachO/chained-fixups-alignment.s
+index c5ef972..3613ca3 100644
+--- a/lld/test/MachO/chained-fixups-alignment.s
++++ b/lld/test/MachO/chained-fixups-alignment.s
+@@ -21,8 +21,17 @@
+ # STRADDLE:      error: {{.*}}straddle.o:(symbol _p+0x0): fixup straddles page boundary; stop packing structs containing pointers or link with -no_fixup_chains
+ # STRADDLE-NEXT: error: {{.*}}straddle.o:(symbol _p+0x0): fixup is not 4-byte aligned; stop packing structs containing pointers or link with -no_fixup_chains
+ 
+-## 4-byte alignment is enough.
+-# RUN: %lld -arch arm64 -dylib -fixup_chains %t/aligned.o -o /dev/null
++## 4-byte alignment is enough, for rebases, binds, and the "next" fields that
++## chain them.
++# RUN: %lld -arch arm64 -dylib -fixup_chains -U _ext %t/aligned.o -o %t/aligned
++# RUN: llvm-objdump --macho --dyld-info --chained-fixups --syms %t/aligned \
++# RUN:     | FileCheck %s --check-prefix=ALIGNED
++# ALIGNED:      __DATA __data 0x[[#%X,P:]]  {{.*}} rebase 0x[[#%X,TARGET:]]
++# ALIGNED-NEXT: __DATA __data 0x[[#%X,P+8]] {{.*}} bind 0x0 flat-namespace _ext
++# ALIGNED:      page_start[0] = 4
++# ALIGNED:      SYMBOL TABLE:
++# ALIGNED-DAG:  [[#%.16x,P]] l O __DATA,__data _p
++# ALIGNED-DAG:  [[#%.16x,TARGET]] l F __TEXT,__text _target
+ 
+ #--- unaligned.s
+ .data
+@@ -51,6 +60,8 @@ _target:
+ .long 0
+ _p:
+   .quad _target
++_q:
++  .quad _ext
+ 
+ .text
+ _target:

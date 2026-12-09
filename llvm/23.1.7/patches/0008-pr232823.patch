@@ -1,0 +1,74 @@
+From 9e0927da900d595449ec21474d63e6de2f9db7cc Mon Sep 17 00:00:00 2001
+From: Shoaib Meenai <smeenai@fb.com>
+Date: Mon, 19 Oct 2026 10:18:46 -0700
+Subject: [PATCH] [libunwind] Clear the signal frame state after compact unwind
+ steps (#232823)
+
+`_isSignalFrame` was only updated by DWARF steps. After stepping out of a
+signal frame (always DWARF, since compact unwind can't encode them; see
+#186458), compact steps left it set, so later return addresses were
+treated as exact IPs. Besides misreporting `unw_is_signal_frame`, this
+looks up the wrong function's unwind info when a return address is the
+start of the next function (e.g. if there was a noreturn call at the end
+of a function). Clear the state on compact steps.
+
+Assisted-by: Claude Opus 5.5
+---
+ libunwind/src/UnwindCursor.hpp       |  2 ++
+ libunwind/test/signal_frame.pass.cpp | 14 +++++++++++---
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/libunwind/src/UnwindCursor.hpp b/libunwind/src/UnwindCursor.hpp
+index ad110359e26d2e..f307190addadac 100644
+--- a/libunwind/src/UnwindCursor.hpp
++++ b/libunwind/src/UnwindCursor.hpp
+@@ -1090,6 +1090,8 @@ class UnwindCursor : public AbstractUnwindCursor {
+     if ( compactSaysUseDwarf() )
+       return stepWithDwarfFDE(stage2);
+ #endif
++    // Compact encodings can't describe signal frames.
++    _isSignalFrame = false;
+     R dummy;
+     return stepWithCompactEncoding(dummy);
+   }
+diff --git a/libunwind/test/signal_frame.pass.cpp b/libunwind/test/signal_frame.pass.cpp
+index 3e5b938b6502b6..74deb846964ceb 100644
+--- a/libunwind/test/signal_frame.pass.cpp
++++ b/libunwind/test/signal_frame.pass.cpp
+@@ -7,7 +7,8 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
+-// Ensure that functions marked as signal frames are reported as such.
++// Ensure that functions marked as signal frames are reported as such, and that
++// the flag doesn't leak into the frames above them.
+ 
+ // Older clang versions had a bug: .cfi_signal_frame can't be encoded in compact
+ // unwind.
+@@ -31,7 +32,7 @@
+ #include <stdlib.h>
+ #include <libunwind.h>
+ 
+-void test() {
++__attribute__((noinline)) void test() {
+   asm(".cfi_signal_frame");
+   unw_cursor_t cursor;
+   unw_context_t uc;
+@@ -39,9 +40,16 @@ void test() {
+   unw_init_local(&cursor, &uc);
+   assert(unw_step(&cursor) > 0);
+   assert(unw_is_signal_frame(&cursor));
++  assert(unw_step(&cursor) > 0);
++  assert(!unw_is_signal_frame(&cursor));
+ }
+ 
+-int main(int, char**) {
++__attribute__((noinline)) void caller() {
+   test();
++  asm volatile(""); // Prevent a tail call.
++}
++
++int main(int, char **) {
++  caller();
+   return 0;
+ }

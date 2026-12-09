@@ -1,0 +1,174 @@
+Manual backport to llvmorg-23.1.7 of llvm/llvm-project#247844
+(upstream commit 173a8672c0ea1d35862503bd95a979bb1a95e7d5,
+"[aarch64][win] Preserve Rust panic payload across Windows catchret
+expansion"). Resolved: the CATCHRET expansion removed from
+AArch64InstrInfo::expandPostRAPseudo has 23.1.7's form (its ADRP/ADD
+carry no MO_PAGE flags); 23.1.7's AArch64MCInstLower ignores target flags
+on block operands, so the upstream EmitLoweredCatchRet code (with flags)
+lowers the same as before. ISelLowering and the new test applied
+unchanged. Checked: applies after 0001-0008.
+
+diff --git a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+index 8198a05..8c5b0f9 100644
+--- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
++++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+@@ -3239,11 +3239,28 @@ AArch64TargetLowering::EmitF128CSEL(MachineInstr &MI,
+   return EndBB;
+ }
+ 
+-MachineBasicBlock *AArch64TargetLowering::EmitLoweredCatchRet(
+-       MachineInstr &MI, MachineBasicBlock *BB) const {
++MachineBasicBlock *
++AArch64TargetLowering::EmitLoweredCatchRet(MachineInstr &MI,
++                                           MachineBasicBlock *BB) const {
+   assert(!isAsynchronousEHPersonality(classifyEHPersonality(
+              BB->getParent()->getFunction().getPersonalityFn())) &&
+          "SEH does not use catchret!");
++
++  MachineBasicBlock *TargetMBB = MI.getOperand(0).getMBB();
++  const TargetInstrInfo *TII = Subtarget->getInstrInfo();
++  // The runtime expects the continuation address in X0. Materialize it before
++  // PEI inserts the epilogue and keep it live through CATCHRET.
++  BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(AArch64::ADRP))
++      .addReg(AArch64::X0, RegState::Define)
++      .addMBB(TargetMBB, AArch64II::MO_PAGE);
++  BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(AArch64::ADDXri))
++      .addReg(AArch64::X0, RegState::Define)
++      .addReg(AArch64::X0)
++      .addMBB(TargetMBB, AArch64II::MO_PAGEOFF | AArch64II::MO_NC)
++      .addImm(0);
++  TargetMBB->setMachineBlockAddressTaken();
++  MI.addOperand(MachineOperand::CreateReg(AArch64::X0, /*IsDef=*/false,
++                                          /*IsImplicit=*/true));
+   return BB;
+ }
+ 
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+index ce055fd..a46cc03 100644
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.cpp
+@@ -2525,7 +2525,6 @@ bool AArch64InstrInfo::removeCmpToZeroOrOne(
+ 
+ bool AArch64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   if (MI.getOpcode() != TargetOpcode::LOAD_STACK_GUARD &&
+-      MI.getOpcode() != AArch64::CATCHRET &&
+       MI.getOpcode() != AArch64::STACK_GUARD_UNMIX)
+     return false;
+ 
+@@ -2548,30 +2547,6 @@ bool AArch64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+     return true;
+   }
+ 
+-  if (MI.getOpcode() == AArch64::CATCHRET) {
+-    // Skip to the first instruction before the epilog.
+-    const TargetInstrInfo *TII =
+-      MBB.getParent()->getSubtarget().getInstrInfo();
+-    MachineBasicBlock *TargetMBB = MI.getOperand(0).getMBB();
+-    auto MBBI = MachineBasicBlock::iterator(MI);
+-    MachineBasicBlock::iterator FirstEpilogSEH = std::prev(MBBI);
+-    while (FirstEpilogSEH->getFlag(MachineInstr::FrameDestroy) &&
+-           FirstEpilogSEH != MBB.begin())
+-      FirstEpilogSEH = std::prev(FirstEpilogSEH);
+-    if (FirstEpilogSEH != MBB.begin())
+-      FirstEpilogSEH = std::next(FirstEpilogSEH);
+-    BuildMI(MBB, FirstEpilogSEH, DL, TII->get(AArch64::ADRP))
+-        .addReg(AArch64::X0, RegState::Define)
+-        .addMBB(TargetMBB);
+-    BuildMI(MBB, FirstEpilogSEH, DL, TII->get(AArch64::ADDXri))
+-        .addReg(AArch64::X0, RegState::Define)
+-        .addReg(AArch64::X0)
+-        .addMBB(TargetMBB)
+-        .addImm(0);
+-    TargetMBB->setMachineBlockAddressTaken();
+-    return true;
+-  }
+-
+   Register Reg = MI.getOperand(0).getReg();
+   Module &M = *MBB.getParent()->getFunction().getParent();
+   if (M.getStackProtectorGuard() == "sysreg") {
+diff --git a/llvm/test/CodeGen/AArch64/wineh-catchret-preserve-x0.ll b/llvm/test/CodeGen/AArch64/wineh-catchret-preserve-x0.ll
+new file mode 100644
+index 0000000..ecbe95c
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/wineh-catchret-preserve-x0.ll
+@@ -0,0 +1,80 @@
++; RUN: llc -O1 -verify-machineinstrs -mtriple=aarch64-pc-windows-msvc %s -o - | FileCheck %s
++; RUN: llc -O1 -stop-after=post-ra-pseudos -mtriple=aarch64-pc-windows-msvc %s -o - | FileCheck %s --check-prefix=MIR
++
++; The catch return target is passed in x0, so the payload returned by
++; get_payload in x0 must be preserved before that register is reused.
++; CHECK:      // %after1
++; CHECK-NEXT: mov [[PAYLOAD1:x[0-9]+]], x0
++; CHECK-NEXT: adrp x0, [[DEST:.LBB0_[0-9]+]]
++; CHECK-NEXT: add x0, x0, :lo12:[[DEST]]
++; CHECK-NEXT: stur [[PAYLOAD1]], [x29, #-8]
++; CHECK:      // %after2
++; CHECK-NEXT: mov [[PAYLOAD2:x[0-9]+]], x0
++; CHECK-NEXT: adrp x0, [[DEST]]
++; CHECK-NEXT: add x0, x0, :lo12:[[DEST]]
++; CHECK-NEXT: stur [[PAYLOAD2]], [x29, #-8]
++
++; Keep the destination live through the epilogue inserted before CATCHRET.
++; MIR-COUNT-2: CATCHRET {{.*}}implicit $x0
++
++declare i32 @__CxxFrameHandler3(...)
++declare void @may_throw()
++declare { ptr, ptr } @get_payload()
++declare void @consume(ptr, ptr)
++declare void @abort() noreturn
++
++define void @test() personality ptr @__CxxFrameHandler3 {
++entry:
++  %payload = alloca ptr, align 8
++  invoke void @may_throw()
++          to label %normal unwind label %dispatch
++
++dispatch:
++  %cs = catchswitch within none [label %catch1, label %catch2] unwind to caller
++
++catch1:
++  %cp1 = catchpad within %cs [ptr null, i32 0, ptr null]
++  %result1 = invoke { ptr, ptr } @get_payload() [ "funclet"(token %cp1) ]
++             to label %after1 unwind label %terminate1
++
++terminate1:
++  %ts1 = catchswitch within %cp1 [label %term1] unwind to caller
++
++term1:
++  %tc1 = catchpad within %ts1 [ptr null, i32 64, ptr null]
++  call void @abort() [ "funclet"(token %tc1) ]
++  unreachable
++
++after1:
++  %first1 = extractvalue { ptr, ptr } %result1, 0
++  store ptr %first1, ptr %payload, align 8
++  catchret from %cp1 to label %done
++
++catch2:
++  %cp2 = catchpad within %cs [ptr null, i32 64, ptr null]
++  %result2 = invoke { ptr, ptr } @get_payload() [ "funclet"(token %cp2) ]
++             to label %after2 unwind label %terminate2
++
++terminate2:
++  %ts2 = catchswitch within %cp2 [label %term2] unwind to caller
++
++term2:
++  %tc2 = catchpad within %ts2 [ptr null, i32 64, ptr null]
++  call void @abort() [ "funclet"(token %tc2) ]
++  unreachable
++
++after2:
++  %first2 = extractvalue { ptr, ptr } %result2, 0
++  store ptr %first2, ptr %payload, align 8
++  catchret from %cp2 to label %done
++
++normal:
++  ret void
++
++done:
++  %pair = phi { ptr, ptr } [ %result1, %after1 ], [ %result2, %after2 ]
++  %first = load ptr, ptr %payload, align 8
++  %second = extractvalue { ptr, ptr } %pair, 1
++  call void @consume(ptr %first, ptr %second)
++  ret void
++}

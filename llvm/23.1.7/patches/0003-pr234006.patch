@@ -1,0 +1,186 @@
+From 3bd152ddbb6df45e0e07d6c9e9eb1573dcfd3dc6 Mon Sep 17 00:00:00 2001
+From: Oskar Wirga <oskar.wirga@gmail.com>
+Date: Mon, 2 Nov 2026 07:58:07 -0800
+Subject: [PATCH] [lld-macho] Check the alignment of every chained fixup
+ (#234006)
+
+`buildFixupChains` only checked that consecutive fixups on a page are a
+multiple of the stride apart. The first fixup on a page has no
+predecessor, so a single unaligned pointer, or a page of pointers all
+displaced by the same amount, passed, and a bad distance could be blamed
+on an aligned fixup that follows an unaligned one.
+
+Now we check every fixup's alignment in
+`ChainedFixupsSection::finalizeContents` instead, next to the
+page-boundary check from #233911, and report it the same way.
+
+Assisted-by: Claude
+---
+ lld/MachO/SyntheticSections.cpp           | 15 +++--
+ lld/MachO/SyntheticSections.h             |  4 ++
+ lld/MachO/Writer.cpp                      | 18 ++----
+ lld/test/MachO/chained-fixups-alignment.s | 68 +++++++++++++++++++++++
+ 4 files changed, 87 insertions(+), 18 deletions(-)
+ create mode 100644 lld/test/MachO/chained-fixups-alignment.s
+
+diff --git a/lld/MachO/SyntheticSections.cpp b/lld/MachO/SyntheticSections.cpp
+index dcf6eab369b8ee..0aedb065d52133 100644
+--- a/lld/MachO/SyntheticSections.cpp
++++ b/lld/MachO/SyntheticSections.cpp
+@@ -2556,15 +2556,20 @@ void ChainedFixupsSection::finalizeContents() {
+   for (Location &loc : locations) {
+     uint64_t offset =
+         loc.isec->parent->getSegmentOffset() + loc.isec->getOffset(loc.offset);
+-    if (offset % pageSize + target->wordSize > pageSize) {
+-      std::string msg = loc.isec->getLocation(loc.offset) +
+-                        ": fixup straddles page boundary; stop packing structs "
+-                        "containing pointers or link with -no_fixup_chains";
++    auto report = [&](const Twine &problem) {
++      std::string msg = (loc.isec->getLocation(loc.offset) + ": " + problem +
++                         "; stop packing structs containing pointers or link "
++                         "with -no_fixup_chains")
++                            .str();
+       std::string src = loc.isec->getSourceLocation(loc.offset);
+       if (!src.empty())
+         msg += "\n>>> defined at " + src;
+       error(msg);
+-    }
++    };
++    if (offset % pageSize + target->wordSize > pageSize)
++      report("fixup straddles page boundary");
++    if (offset % chainStride != 0)
++      report("fixup is not " + Twine(chainStride) + "-byte aligned");
+     loc.offset = offset;
+   }
+ 
+diff --git a/lld/MachO/SyntheticSections.h b/lld/MachO/SyntheticSections.h
+index 2cc71414d56e74..da262810aabcbd 100644
+--- a/lld/MachO/SyntheticSections.h
++++ b/lld/MachO/SyntheticSections.h
+@@ -784,6 +784,10 @@ class ChainedFixupsSection final : public LinkEditSection {
+ 
+   const std::vector<Location> &getLocations() const { return locations; }
+ 
++  // Each fixup's "next" field holds the distance to the next fixup on its page
++  // in units of this stride, so every fixup must be aligned to it.
++  static constexpr uint32_t chainStride = 4; // for DYLD_CHAINED_PTR_64
++
+   bool hasWeakBinding() const { return hasWeakBind; }
+   bool hasNonWeakDefinition() const { return hasNonWeakDef; }
+ 
+diff --git a/lld/MachO/Writer.cpp b/lld/MachO/Writer.cpp
+index d9fb7a231b97f9..6aae568f9de27f 100644
+--- a/lld/MachO/Writer.cpp
++++ b/lld/MachO/Writer.cpp
+@@ -1308,7 +1308,6 @@ void Writer::buildFixupChains() {
+   TimeTraceScope timeScope("Build fixup chains");
+ 
+   const uint64_t pageSize = target->getPageSize();
+-  constexpr uint32_t stride = 4; // for DYLD_CHAINED_PTR_64
+ 
+   for (size_t i = 0, count = loc.size(); i < count;) {
+     const OutputSegment *oseg = loc[i].isec->parent->parent;
+@@ -1319,24 +1318,17 @@ void Writer::buildFixupChains() {
+     while (i < count && loc[i].isec->parent->parent == oseg &&
+            (loc[i].offset / pageSize) == pageIdx) {
+       uint64_t offset = loc[i].offset - loc[i - 1].offset;
+-
+-      auto fail = [&](Twine message) {
++      if (offset < target->wordSize) {
+         error(loc[i].isec->getSegName() + "," + loc[i].isec->getName() +
+               ", offset " +
+               Twine(loc[i].offset - loc[i].isec->parent->getSegmentOffset()) +
+-              ": " + message);
+-      };
+-
+-      if (offset < target->wordSize)
+-        return fail("fixups overlap");
+-      if (offset % stride != 0)
+-        return fail(
+-            "fixups are unaligned (offset " + Twine(offset) +
+-            " is not a multiple of the stride). Re-link with -no_fixup_chains");
++              ": fixups overlap");
++        return;
++      }
+ 
+       // The "next" field is in the same location for bind and rebase entries.
+       reinterpret_cast<dyld_chained_ptr_64_bind *>(buf + loc[i - 1].offset)
+-          ->next = offset / stride;
++          ->next = offset / ChainedFixupsSection::chainStride;
+       ++i;
+     }
+   }
+diff --git a/lld/test/MachO/chained-fixups-alignment.s b/lld/test/MachO/chained-fixups-alignment.s
+new file mode 100644
+index 00000000000000..c5ef9720f535ad
+--- /dev/null
++++ b/lld/test/MachO/chained-fixups-alignment.s
+@@ -0,0 +1,68 @@
++# REQUIRES: aarch64
++# RUN: rm -rf %t; split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-darwin %t/unaligned.s -o %t/unaligned.o
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-darwin %t/aligned.s -o %t/aligned.o
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-darwin %t/straddle.s -o %t/straddle.o
++
++## Every chained fixup must be 4-byte aligned, including the first one on a
++## page, which has no predecessor to measure its distance from.
++# RUN: not %lld -arch arm64 -dylib -fixup_chains %t/unaligned.o -o /dev/null 2>&1 \
++# RUN:     | FileCheck %s --implicit-check-not=error:
++# CHECK-DAG: error: {{.*}}unaligned.o:(symbol _first+0x0): fixup is not 4-byte aligned; stop packing structs containing pointers or link with -no_fixup_chains
++# CHECK-DAG: error: {{.*}}unaligned.o:(symbol _shifted+0x0): fixup is not 4-byte aligned; stop packing structs containing pointers or link with -no_fixup_chains
++# CHECK-DAG: error: {{.*}}unaligned.o:(symbol _after_aligned+0x0): fixup is not 4-byte aligned; stop packing structs containing pointers or link with -no_fixup_chains
++
++## ...but they work without chained fixups.
++# RUN: %lld -arch arm64 -dylib -no_fixup_chains %t/unaligned.o -o /dev/null
++
++## A fixup can both straddle a page boundary and be unaligned; report both.
++# RUN: not %lld -arch arm64 -dylib -fixup_chains %t/straddle.o -o /dev/null 2>&1 \
++# RUN:     | FileCheck %s --check-prefix=STRADDLE --implicit-check-not=error:
++# STRADDLE:      error: {{.*}}straddle.o:(symbol _p+0x0): fixup straddles page boundary; stop packing structs containing pointers or link with -no_fixup_chains
++# STRADDLE-NEXT: error: {{.*}}straddle.o:(symbol _p+0x0): fixup is not 4-byte aligned; stop packing structs containing pointers or link with -no_fixup_chains
++
++## 4-byte alignment is enough.
++# RUN: %lld -arch arm64 -dylib -fixup_chains %t/aligned.o -o /dev/null
++
++#--- unaligned.s
++.data
++.p2align 3
++.byte 0
++## The first fixup on the page.
++_first:
++  .quad _target
++## A multiple of 4 bytes after an unaligned fixup.
++_shifted:
++  .quad _target
++.p2align 3
++.quad _target
++.byte 0
++## Not a multiple of 4 bytes after an aligned fixup.
++_after_aligned:
++  .quad _target
++
++.text
++_target:
++  ret
++
++#--- aligned.s
++.data
++.p2align 3
++.long 0
++_p:
++  .quad _target
++
++.text
++_target:
++  ret
++
++#--- straddle.s
++.data
++.p2align 14
++.space 0x3ffd
++_p:
++  .quad _target
++
++.text
++_target:
++  ret

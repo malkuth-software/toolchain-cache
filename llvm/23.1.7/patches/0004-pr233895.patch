@@ -1,0 +1,71 @@
+From 88d89008c958bb9c67bec9f882f61c408e44bf3f Mon Sep 17 00:00:00 2001
+From: Nico Weber <thakis@chromium.org>
+Date: Thu, 22 Oct 2026 10:21:32 -0400
+Subject: [PATCH] [lld/mac] Error out on too large chained fixups (#233895)
+
+Chained fixups are stored in a uint16_t, so reject binaries that would
+overflow that, instead of silently writing broken data.
+
+Page size is smaller on intel than on arm, so this will likely be hit
+only on Intel.
+
+Fixes #233880.
+---
+ lld/MachO/SyntheticSections.cpp               |  7 ++++-
+ lld/test/MachO/chained-fixups-large-segment.s | 29 +++++++++++++++++++
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/MachO/chained-fixups-large-segment.s
+
+diff --git a/lld/MachO/SyntheticSections.cpp b/lld/MachO/SyntheticSections.cpp
+index 28f612317cb453..23ee0a35086598 100644
+--- a/lld/MachO/SyntheticSections.cpp
++++ b/lld/MachO/SyntheticSections.cpp
+@@ -2579,7 +2579,12 @@ void ChainedFixupsSection::finalizeContents() {
+     const Location &firstLoc = locations[i];
+     fixupSegments.emplace_back(firstLoc.isec->parent->parent);
+     while (i < count && sameSegment(locations[i], firstLoc)) {
+-      uint32_t pageIdx = locations[i].offset / pageSize;
++      uint64_t pageIdx = locations[i].offset / pageSize;
++      if (pageIdx >= UINT16_MAX) {
++        fatal("page index in " + locations[i].isec->getSegName() + "," +
++              locations[i].isec->getName() + " too large for chained fixups; " +
++              "use -no_fixup_chains");
++      }
+       fixupSegments.back().pageStarts.emplace_back(
+           pageIdx, locations[i].offset % pageSize);
+       ++i;
+diff --git a/lld/test/MachO/chained-fixups-large-segment.s b/lld/test/MachO/chained-fixups-large-segment.s
+new file mode 100644
+index 00000000000000..7dd55c97fbf09a
+--- /dev/null
++++ b/lld/test/MachO/chained-fixups-large-segment.s
+@@ -0,0 +1,29 @@
++# REQUIRES: x86
++# RUN: llvm-mc -filetype=obj -triple=x86_64-apple-darwin %s -o %t.o
++
++## This aligns __big to end up on page 65534, which is still valid.
++# RUN: %lld -dylib -fixup_chains -o %t %t.o -sectalign __DATA __big 0x10000000
++# RUN: llvm-objdump --macho --chained-fixups %t | FileCheck %s
++# CHECK:      chained starts in segment 1 (__DATA)
++# CHECK:        page_count = 65535
++# CHECK-NEXT:   page_start[0] = 0
++# CHECK-NEXT:   page_start[1] = 65535 (DYLD_CHAINED_PTR_START_NONE)
++# CHECK:        page_start[65534] = 0
++
++## This aligns __big to end up on a page > UINT16_MAX.
++# RUN: not %lld -dylib -fixup_chains -o %t.bad %t.o -sectalign __DATA __big 0x20000000 2>&1 \
++# RUN:     | FileCheck --check-prefix=ERR %s
++# ERR: error: page index in __DATA,__big too large for chained fixups; use -no_fixup_chains
++
++.text
++.space 0x1000
++
++.data
++.p2align 3
++_p1:
++  .quad _p1
++
++.section __DATA,__big
++.p2align 3
++_p2:
++  .quad _p2
