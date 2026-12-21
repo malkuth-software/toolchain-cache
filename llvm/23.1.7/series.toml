@@ -1,4 +1,5 @@
-# The gf1 patch series on llvmorg-23.1.7: applied in this order with
+# The gf2 patch series on llvmorg-23.1.7 (gf2: gf1 plus the built-in
+# safe-point extension, extensions/; the patches are unchanged): applied in this order with
 # `git apply`, nothing else (recipe/build.sh). The patch-set digest
 # (recipe/patchset.py) covers the source tarball's SHA-256, every patch
 # file's SHA-256 in this order and every recipe file, so any change is a new
@@ -8,7 +9,7 @@
 # llvm-23.1.7-gf<N>; Q7 one cut on 23.1.7, next base LLVM 25.
 schema = 1
 release = "23.1.7"
-vendor = "gf1"
+vendor = "gf2"
 
 [source]
 url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz"

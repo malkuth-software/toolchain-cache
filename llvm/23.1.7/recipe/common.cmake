@@ -26,6 +26,19 @@ set(CLANG_LINK_CLANG_DYLIB ON CACHE BOOL "")
 set(LLVM_ENABLE_PLUGINS ON CACHE BOOL "")
 set(CLANG_PLUGIN_SUPPORT ON CACHE BOOL "")
 
+# The ManagedThread safe-point pass (STXlib tools/managed_safepoints; a copy
+# in ../extensions/managed_safepoints, SOURCE.md there) built in as LLVM's
+# static extension: clang, opt and lld's LTO backend run it through
+# llvm/Support/Extension.def, and it is on in units given
+# -mllvm -managed-safepoints-enable (stxlib_managed_profile). Built in on
+# every host because clang cannot load pass plugins reliably on Windows,
+# and the profile is no single-OS feature. It is our own code beside LLVM's
+# tree, not a patch to it: the series' patches stay upstream code only.
+set(LLVM_EXTERNAL_PROJECTS "stxlib_managed_safepoints" CACHE STRING "")
+set(LLVM_EXTERNAL_STXLIB_MANAGED_SAFEPOINTS_SOURCE_DIR
+    "${CMAKE_CURRENT_LIST_DIR}/../extensions/managed_safepoints/llvm" CACHE PATH "")
+set(LLVM_STXLIBMANAGEDSAFEPOINTS_LINK_INTO_TOOLS ON CACHE BOOL "")
+
 set(LLVM_ENABLE_ASSERTIONS OFF CACHE BOOL "")
 set(LLVM_INCLUDE_TESTS OFF CACHE BOOL "")
 set(LLVM_INCLUDE_BENCHMARKS OFF CACHE BOOL "")
@@ -42,9 +55,9 @@ foreach(_gf_feature ZLIB ZSTD LIBXML2 LIBEDIT LIBPFM CURL HTTPLIB Z3_SOLVER FFI)
     set(LLVM_ENABLE_${_gf_feature} OFF CACHE BOOL "")
 endforeach()
 
-# The vendor every --version prints ("gf1 clang version 23.1.7",
-# "gf1 LLD 23.1.7"); compiler_identity.py reads the release after it.
-set(GF_VENDOR "gf1" CACHE STRING "llvm-23.1.7-gf<N>: set by build.sh from series.toml")
+# The vendor every --version prints ("gf2 clang version 23.1.7",
+# "gf2 LLD 23.1.7"); compiler_identity.py reads the release after it.
+set(GF_VENDOR "gf2" CACHE STRING "llvm-23.1.7-gf<N>: set by build.sh from series.toml")
 set(CLANG_VENDOR "${GF_VENDOR}" CACHE STRING "")
 set(LLD_VENDOR "${GF_VENDOR}" CACHE STRING "")
 set(PACKAGE_VENDOR "${GF_VENDOR}" CACHE STRING "")

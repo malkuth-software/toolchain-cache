@@ -1,8 +1,10 @@
-# llvm-23.1.7-gf1: our LLVM, one package per host
+# llvm-23.1.7-gf2: our LLVM, one package per host
 
 LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and published here. Each host
 gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
 official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry no code of our own (owner Q8).
+Our own code is built beside LLVM's tree, never patched into it: since gf2, the ManagedThread
+safe-point pass (`extensions/managed_safepoints`), linked in as a static extension.
 
 ## What is here
 
@@ -10,8 +12,9 @@ official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry 
 | --- | --- |
 | `series.toml` | the source tarball (SHA-256) and the nine patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
 | `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007 and 0008 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. All nine apply in order to llvmorg-23.1.7 (checked on the M4, 2026-12-06) |
-| `SHA256SUMS` | the tarball and every patch |
-| `recipe/common.cmake` | the shared CMake cache: AArch64 and X86 only; one shared libLLVM and libclang-cpp that every program, the Clang plugin and the LibTooling tools link; only the programs our builds and gates call; compiler-rt with our sanitizers, libFuzzer and profile; vendor `gf1` |
+| `extensions/managed_safepoints/` | STXlib's safe-point pass (a copy; SOURCE.md), built as an LLVM external project with `LLVM_STXLIBMANAGEDSAFEPOINTS_LINK_INTO_TOOLS`, so clang, opt and lld's LTO backend run it under `-mllvm -managed-safepoints-enable` on every host, Windows included |
+| `SHA256SUMS` | the tarball, every patch and every extension file |
+| `recipe/common.cmake` | the shared CMake cache: AArch64 and X86 only; one shared libLLVM and libclang-cpp that every program, the Clang plugin and the LibTooling tools link; only the programs our builds and gates call; compiler-rt with our sanitizers, libFuzzer and profile; vendor `gf2` |
 | `recipe/macos.cmake`, `linux.cmake`, `windows-mingw.cmake` | one cache per host family |
 | `recipe/build.sh` | fetch, verify, patch, configure, `ninja distribution`, `install-distribution-stripped`, package, per host |
 | `recipe/package.py` | trims compiler-rt to the host's target and strips its debug information, adds licences and provenance, runs the **size gate** (fails over 350 MB and lists the largest files and directories), then writes `toolchain.json`, the deterministic `.tar.zst` and its `.sha256` |
@@ -25,8 +28,9 @@ twenty, only the programs we call, no flang, MLIR, LLDB, BOLT or Polly, and noth
 
 ## Who builds what
 
-Nothing here runs in CI. A cut is built once per `gf<N>` and published as release `llvm-23.1.7-gf1`
-of this repository, with assets `llvm-23.1.7-gf1-<host>.tar.zst` and `.sha256`.
+Nothing here runs in CI. A cut is built once per `gf<N>` and published as release `llvm-23.1.7-gf<N>`
+of this repository, with assets `llvm-23.1.7-gf<N>-<host>.tar.zst` and `.sha256` (gf1 is published;
+gf2, with the extension, is the next cut).
 
 | host package | built by | where | command | wall time (estimate) |
 | --- | --- | --- | --- | --- |
