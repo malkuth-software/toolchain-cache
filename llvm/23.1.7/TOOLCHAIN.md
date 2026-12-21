@@ -2,9 +2,11 @@
 
 LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and published here. Each host
 gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
-official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry no code of our own (owner Q8).
-Our own code is built beside LLVM's tree, never patched into it: since gf2, the ManagedThread
-safe-point pass (`extensions/managed_safepoints`), linked in as a static extension.
+official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches in `series.toml` are
+upstream LLVM changes. Since gf2 the compiler also carries our own ManagedThread safe-point pass
+(`extensions/managed_safepoints`, a self-contained copy of STXlib's), built beside LLVM's tree and
+linked in as a static extension. It acts only in units compiled with
+`-mllvm -managed-safepoints-enable`; every other compile is unchanged.
 
 ## What is here
 
@@ -99,3 +101,10 @@ Nothing has been built. Checked so far:
 - `test_package.py` passes.
 
 The projected sizes in SIZE.md are projections, and the size gate is what holds the line.
+
+## Inputs
+
+- An earlier sentence here, "The patches carry no code of our own (owner Q8)", added in 26ce324 on
+  2026-12-06, was not an owner ruling; the owner has said they never made it. The rule now is the
+  one stated at the top: the compiler carries our self-contained safe-point pass as a static
+  extension, gated by `-mllvm -managed-safepoints-enable`.
