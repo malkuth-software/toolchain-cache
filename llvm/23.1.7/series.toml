@@ -171,3 +171,16 @@ affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-ar
 changes_codegen = false
 backport = "written against 23.1.7"
 drop_when = "never: carried to each new base"
+
+[[patch]]
+file = "patches/0013-slp-operand-order.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[SLP] Order one user's operands by their index"
+why = "a tie in a priority queue left the operand order to the C++ library clang was built with, so clang built on macOS and on Linux made different code"
+components = ["llvm-vectorize"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = true
+backport = "written against 23.1.7"
+drop_when = "upstream orders them"

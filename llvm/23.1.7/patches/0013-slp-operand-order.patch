@@ -1,0 +1,22 @@
+Our own. SLPVectorizer's reorderBottomToTop takes operands from a priority
+queue whose comparison called two operands of one user equal. Which came
+first was then the C++ library's choice, and libc++ and libstdc++ choose
+differently: a compiler built on macOS and one built on Linux made different
+code from the same input. Operands of one user are now ordered by their own
+index. LLVM main has the same comparison (2026-12-22).
+
+diff --git a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp b/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
+--- a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
++++ b/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
+@@ -9187,7 +9187,10 @@
+ void BoUpSLP::reorderBottomToTop(bool IgnoreReorder) {
+   struct TreeEntryCompare {
+     bool operator()(const TreeEntry *LHS, const TreeEntry *RHS) const {
+-      if (LHS->UserTreeIndex && RHS->UserTreeIndex)
++      // Operands of one user are ordered by their own index: a tie would leave
++      // their order, and the code made from it, to the C++ library's heap.
++      if (LHS->UserTreeIndex && RHS->UserTreeIndex &&
++          LHS->UserTreeIndex.UserTE != RHS->UserTreeIndex.UserTE)
+         return LHS->UserTreeIndex.UserTE->Idx < RHS->UserTreeIndex.UserTE->Idx;
+       return LHS->Idx < RHS->Idx;
+     }
