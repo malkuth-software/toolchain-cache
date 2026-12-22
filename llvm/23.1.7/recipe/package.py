@@ -77,9 +77,15 @@ def trim_runtimes(prefix: Path, host: str, runtime_from: Path | None, strip: str
     keep: str = TRIPLES[host]
     if not keep:
         return
-    lib: Path = resource_lib(prefix)
-    if runtime_from is not None:
-        source: Path = resource_lib(runtime_from) / keep
+    lib: Path
+    if runtime_from is None:
+        lib = resource_lib(prefix)
+    else:
+        # A cross-compiled toolchain installs no compiler-rt, so it has no such directory yet.
+        native: Path = resource_lib(runtime_from)
+        lib = prefix / 'lib' / 'clang' / native.parent.name / 'lib'
+        lib.mkdir(parents=True, exist_ok=True)
+        source: Path = native / keep
         if not source.is_dir():
             raise PackageError(f'{source} is missing: the native build makes the cross package\'s compiler-rt')
         shutil.rmtree(lib / keep, ignore_errors=True)

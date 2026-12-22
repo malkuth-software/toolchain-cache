@@ -47,6 +47,8 @@ if(GF_CROSS_SYSROOT)
     set(CMAKE_CXX_COMPILER_TARGET "${_gf_triple}" CACHE STRING "")
     set(CMAKE_ASM_COMPILER_TARGET "${_gf_triple}" CACHE STRING "")
     set(LLVM_NATIVE_TOOL_DIR "${GF_NATIVE_TOOLS}" CACHE PATH "")
+    # The builder's own strip knows only its own machine's files.
+    set(CMAKE_STRIP "${GF_NATIVE_TOOLS}/llvm-strip" CACHE FILEPATH "")
     set(LLVM_ENABLE_RUNTIMES "" CACHE STRING "")
 else()
     # The native build: compiler-rt for both machines of this C
