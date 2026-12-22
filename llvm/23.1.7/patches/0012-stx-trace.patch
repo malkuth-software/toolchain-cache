@@ -1,0 +1,672 @@
+Our own. Function tracing for STXlib: -fstx-trace makes a function of 32 or
+more instructions, or with a loop, test the word stx_trace_word at its entry
+and where it leaves, and branch to STXlib's bookkeeping while it is not zero
+(llvm/include/llvm/CodeGen/StxTrace.h). [[clang::stx_untraced]] and
+[[clang::stx_kernel]] keep a function out; an optimized build rejects a
+stx_kernel function that calls one that is not. Without the flag and the
+marks the output for every target is what it was. Applies after 0011.
+
+diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -958,6 +958,20 @@
+   let Spellings = [GCC<"artificial">];
+   let Subjects = SubjectList<[InlineFunction]>;
+   let Documentation = [ArtificialDocs];
++  let SimpleHandler = 1;
++}
++
++def StxUntraced : InheritableAttr {
++  let Spellings = [Clang<"stx_untraced">];
++  let Subjects = SubjectList<[Function, ObjCMethod]>;
++  let Documentation = [Undocumented];
++  let SimpleHandler = 1;
++}
++
++def StxKernel : InheritableAttr {
++  let Spellings = [Clang<"stx_kernel">];
++  let Subjects = SubjectList<[Function]>;
++  let Documentation = [Undocumented];
+   let SimpleHandler = 1;
+ }
+ 
+diff --git a/clang/include/clang/Basic/CodeGenOptions.def b/clang/include/clang/Basic/CodeGenOptions.def
+--- a/clang/include/clang/Basic/CodeGenOptions.def
++++ b/clang/include/clang/Basic/CodeGenOptions.def
+@@ -123,6 +123,7 @@
+ 
+ CODEGENOPT(XRayInstrumentFunctions , 1, 0, Benign) ///< Set when -fxray-instrument is
+                                                    ///< enabled.
++CODEGENOPT(StxTrace, 1, 0, Benign) ///< Set when -fstx-trace is enabled.
+ CODEGENOPT(StackSizeSection  , 1, 0, Benign) ///< Set when -fstack-size-section is enabled.
+ 
+ ///< Set when -femit-compact-unwind-non-canonical is enabled.
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -4925,6 +4925,11 @@
+                   PosFlag<SetTrue, [], [ClangOption, CC1Option],
+                           "Emit a call graph section">,
+                   NegFlag<SetFalse>>;
++defm stx_trace : BoolFOption<"stx-trace",
++  CodeGenOpts<"StxTrace">, DefaultFalse,
++  PosFlag<SetTrue, [], [ClangOption, CC1Option],
++          "Let STXlib trace this unit's functions when a program asks for it">,
++  NegFlag<SetFalse>>;
+ defm stack_size_section : BoolFOption<"stack-size-section",
+   CodeGenOpts<"StackSizeSection">, DefaultFalse,
+   PosFlag<SetTrue, [], [ClangOption, CC1Option],
+diff --git a/clang/lib/CodeGen/CodeGenFunction.cpp b/clang/lib/CodeGen/CodeGenFunction.cpp
+--- a/clang/lib/CodeGen/CodeGenFunction.cpp
++++ b/clang/lib/CodeGen/CodeGenFunction.cpp
+@@ -888,6 +888,11 @@
+         FD->getBody()->getStmtClass() == Stmt::CoroutineBodyStmtClass)
+       SanOpts.Mask &= ~SanitizerKind::Null;
+ 
++  // A function the source marks keeps out of STXlib's traces.
++  if (CGM.getCodeGenOpts().StxTrace &&
++      !(D && (D->hasAttr<StxUntracedAttr>() || D->hasAttr<StxKernelAttr>())))
++    Fn->addFnAttr("stx-trace");
++
+   // Apply xray attributes to the function (as a string, for now)
+   bool AlwaysXRayAttr = false;
+   if (const auto *XRayAttr = D ? D->getAttr<XRayInstrumentAttr>() : nullptr) {
+diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
+--- a/clang/lib/CodeGen/CodeGenModule.cpp
++++ b/clang/lib/CodeGen/CodeGenModule.cpp
+@@ -3604,6 +3604,10 @@
+   if (!IsIncompleteFunction)
+     SetLLVMFunctionAttributes(GD, getTypes().arrangeGlobalDeclaration(GD), F,
+                               IsThunk);
++
++  // Callers check this mark too, so a declaration carries it.
++  if (FD->hasAttr<StxKernelAttr>())
++    F->addFnAttr("stx-kernel");
+ 
+   // Add the Returned attribute for "this", except for iOS 5 and earlier
+   // where substantial code, including the libstdc++ dylib, was compiled with
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6890,6 +6890,8 @@
+                    options::OPT_fno_experimental_call_graph_section, false))
+     CmdArgs.push_back("-fexperimental-call-graph-section");
+ 
++  Args.addOptInFlag(CmdArgs, options::OPT_fstx_trace,
++                    options::OPT_fno_stx_trace);
+   Args.addOptInFlag(CmdArgs, options::OPT_fstack_size_section,
+                     options::OPT_fno_stack_size_section);
+ 
+diff --git a/llvm/include/llvm/CodeGen/StxTrace.h b/llvm/include/llvm/CodeGen/StxTrace.h
+new file mode 100644
+--- /dev/null
++++ b/llvm/include/llvm/CodeGen/StxTrace.h
+@@ -0,0 +1,185 @@
++//===- StxTrace.h - Function tracing shared by the targets ------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// A traced function tests one word, stx_trace_word, before its prologue and
++// where it leaves, and branches to STXlib's bookkeeping only when the word is
++// not zero. The bookkeeping is one set of functions per module:
++//
++//   stx_trace_enter        jumped to before the prologue. The scratch register
++//                          (r11, x17) holds the address of the body, which
++//                          names the function and is where it goes on to.
++//   stx_trace_leave        jumped to in place of a return; it returns to the
++//                          function's caller.
++//   stx_trace_leave_to     jumped to before a tail call; it goes on to the
++//                          address in the scratch register.
++//   stx_trace_leave_frame  called before an epilogue on x64 Windows, where the
++//                          system reads the epilogue's own instructions and a
++//                          test between them would hide it.
++//
++// Each keeps every register but the scratch registers (r11; x16 and x17);
++// stx_trace_leave_frame keeps r11 too. The return address is never changed, so
++// any unwinder walks a traced stack. Functions are paired by stack depth.
++//
++// A function marked stx_kernel is never traced, and its time is its caller's.
++// The mark is a promise the pass checks on the instructions: it calls only
++// other kernels, functions that never return and what the compiler itself
++// calls, and calls nothing through a pointer. At -O0, where calls are left
++// that optimization removes, nothing is checked. That it keeps no pointer it
++// is given is not checked.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CODEGEN_STXTRACE_H
++#define LLVM_CODEGEN_STXTRACE_H
++
++#include "llvm/CodeGen/LivePhysRegs.h"
++#include "llvm/CodeGen/MachineFunction.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/IR/DiagnosticInfo.h"
++#include "llvm/IR/Function.h"
++#include "llvm/ADT/StringSwitch.h"
++#include "llvm/IR/LLVMContext.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Target/TargetMachine.h"
++#include <string>
++#include "llvm/TargetParser/Triple.h"
++
++namespace llvm::stxtrace {
++
++inline constexpr char WordName[] = "stx_trace_word";
++inline constexpr char EnterName[] = "stx_trace_enter";
++inline constexpr char LeaveName[] = "stx_trace_leave";
++inline constexpr char LeaveToName[] = "stx_trace_leave_to";
++inline constexpr char LeaveFrameName[] = "stx_trace_leave_frame";
++
++// A function of fewer instructions is not traced: the test would be a large
++// part of what it does.
++inline cl::opt<unsigned> SmallestTraced(
++    "stx-trace-smallest", cl::Hidden, cl::init(32),
++    cl::desc("Instructions a function without a loop needs to be traced"));
++inline cl::opt<unsigned> SmallestLoop(
++    "stx-trace-smallest-loop", cl::Hidden, cl::init(0),
++    cl::desc("Instructions a function with a loop needs to be traced"));
++
++inline bool wanted(const MachineFunction &MF) {
++  const Function &F = MF.getFunction();
++  if (!F.hasFnAttribute("stx-trace") || F.hasFnAttribute(Attribute::Naked) ||
++      F.hasFnAttribute("thunk") || MF.empty())
++    return false;
++  unsigned Count = 0;
++  bool Loop = false;
++  for (const MachineBasicBlock &MBB : MF) {
++    for (const MachineInstr &MI : MBB)
++      Count += !MI.isMetaInstruction();
++    // Every loop has an edge to the same or an earlier block.
++    for (const MachineBasicBlock *Next : MBB.successors())
++      Loop |= Next->getNumber() <= MBB.getNumber();
++  }
++  return Count >= (Loop ? SmallestLoop : SmallestTraced);
++}
++
++// The C library's functions that the compiler calls on its own account.
++inline bool compilerCalls(StringRef Name) {
++  return StringSwitch<bool>(Name)
++      .Cases({"memcpy", "memmove", "memset", "memcmp", "bzero"}, true)
++      .Cases({"__memcpy_chk", "__memmove_chk", "__memset_chk"}, true)
++      .Cases({"sqrt", "sqrtf", "fma", "fmaf"}, true)
++      .Default(false);
++}
++
++inline void checkKernel(const MachineFunction &MF) {
++  const Function &F = MF.getFunction();
++  if (!F.hasFnAttribute("stx-kernel") || F.hasOptNone() ||
++      MF.getTarget().getOptLevel() == CodeGenOptLevel::None)
++    return;
++  for (const MachineBasicBlock &MBB : MF)
++    for (const MachineInstr &MI : MBB) {
++      if (!MI.isCall())
++        continue;
++      const Function *Callee = nullptr;
++      bool Named = false;
++      for (const MachineOperand &MO : MI.operands()) {
++        if (MO.isGlobal())
++          Callee = dyn_cast<Function>(MO.getGlobal()->stripPointerCasts());
++        // A symbol without a declaration is the compiler's own call.
++        Named |= MO.isGlobal() || MO.isSymbol();
++      }
++      if (Named && !Callee)
++        continue;
++      if (Callee && (Callee->hasFnAttribute("stx-kernel") ||
++                     Callee->doesNotReturn() ||
++                     compilerCalls(Callee->getName())))
++        continue;
++      F.getContext().diagnose(DiagnosticInfoUnsupported(
++          F,
++          Callee ? "a stx_kernel function calls '" + Callee->getName().str() +
++                       "', which is not one"
++                 : std::string("a stx_kernel function calls through a pointer"),
++          MI.getDebugLoc()));
++    }
++}
++
++// The first instruction of the epilogue that ends at `Exit`, or `Exit`.
++inline MachineBasicBlock::iterator epilogueOf(MachineBasicBlock &MBB,
++                                              MachineBasicBlock::iterator Exit) {
++  for (auto I = MBB.begin(); I != Exit; ++I)
++    if (I->getFlag(MachineInstr::FrameDestroy))
++      return I;
++  return Exit;
++}
++
++// Puts an empty block before the function's first, with its live registers.
++inline MachineBasicBlock *addEntry(MachineFunction &MF) {
++  MachineBasicBlock &Body = MF.front();
++  MachineBasicBlock *Entry = MF.CreateMachineBasicBlock(Body.getBasicBlock());
++  MF.insert(MF.begin(), Entry);
++  for (const auto &Live : Body.liveins())
++    Entry->addLiveIn(Live);
++  Entry->addSuccessor(&Body, BranchProbability::getOne());
++  Body.setLabelMustBeEmitted();
++  Body.setMachineBlockAddressTaken();
++  return Entry;
++}
++
++inline MachineBasicBlock *addCold(MachineFunction &MF,
++                                  MachineBasicBlock &From) {
++  MachineBasicBlock *Cold = MF.CreateMachineBasicBlock(From.getBasicBlock());
++  MF.push_back(Cold);
++  From.addSuccessor(Cold, BranchProbability::getZero());
++  return Cold;
++}
++
++// Moves `At` and what follows it to a new block after `MBB`.
++inline MachineBasicBlock *splitBefore(MachineBasicBlock &MBB,
++                                      MachineBasicBlock::iterator At) {
++  MachineFunction &MF = *MBB.getParent();
++  MachineBasicBlock *Rest = MF.CreateMachineBasicBlock(MBB.getBasicBlock());
++  MF.insert(std::next(MBB.getIterator()), Rest);
++  Rest->splice(Rest->begin(), &MBB, At, MBB.end());
++  Rest->transferSuccessorsAndUpdatePHIs(&MBB);
++  MBB.addSuccessor(Rest, BranchProbability::getOne());
++  LivePhysRegs Live;
++  computeAndAddLiveIns(Live, *Rest);
++  return Rest;
++}
++
++// The registers `Next` needs are live through `Cold`; `Jump`, when it leaves
++// the function, uses them.
++inline void keepLive(MachineBasicBlock &Cold, const MachineBasicBlock &Next,
++                     MachineInstrBuilder *Jump) {
++  for (const auto &Live : Next.liveins()) {
++    Cold.addLiveIn(Live);
++    if (Jump)
++      Jump->addReg(Live.PhysReg, RegState::Implicit);
++  }
++  Cold.sortUniqueLiveIns();
++}
++
++} // namespace llvm::stxtrace
++
++#endif // LLVM_CODEGEN_STXTRACE_H
+diff --git a/llvm/lib/Target/AArch64/AArch64.h b/llvm/lib/Target/AArch64/AArch64.h
+--- a/llvm/lib/Target/AArch64/AArch64.h
++++ b/llvm/lib/Target/AArch64/AArch64.h
+@@ -64,6 +64,7 @@
+ FunctionPass *createAArch64ConditionOptimizerLegacyPass();
+ FunctionPass *createAArch64A57FPLoadBalancingLegacyPass();
+ FunctionPass *createAArch64A53Fix835769LegacyPass();
++FunctionPass *createAArch64StxTracePass();
+ FunctionPass *createFalkorHWPFFixPass();
+ FunctionPass *createFalkorMarkStridedAccessesPass();
+ FunctionPass *createAArch64PointerAuthPass();
+diff --git a/llvm/lib/Target/AArch64/AArch64StxTrace.cpp b/llvm/lib/Target/AArch64/AArch64StxTrace.cpp
+new file mode 100644
+--- /dev/null
++++ b/llvm/lib/Target/AArch64/AArch64StxTrace.cpp
+@@ -0,0 +1,147 @@
++//===- AArch64StxTrace.cpp - Function tracing for arm64 -------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// See llvm/CodeGen/StxTrace.h. Runs before branch relaxation, which sees
++// ordinary branches here and lengthens them where a function is large.
++//
++//===----------------------------------------------------------------------===//
++
++#include "AArch64.h"
++#include "AArch64InstrInfo.h"
++#include "AArch64Subtarget.h"
++#include "Utils/AArch64BaseInfo.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/StxTrace.h"
++
++using namespace llvm;
++
++namespace {
++
++class AArch64StxTrace : public MachineFunctionPass {
++public:
++  static char ID;
++  AArch64StxTrace() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override {
++    return "AArch64 STX function tracing";
++  }
++  bool runOnMachineFunction(MachineFunction &MF) override;
++
++private:
++  const AArch64InstrInfo *TII = nullptr;
++
++  void test(MachineBasicBlock &MBB, MachineBasicBlock &Cold);
++  void jumpOut(MachineBasicBlock &Cold, MachineBasicBlock &Next,
++               const char *Name);
++  void describe(MachineBasicBlock &MBB, MachineBasicBlock::iterator At,
++                MachineInstr::MIFlag Flag);
++  void leave(MachineBasicBlock &MBB, MachineInstr &Exit, bool Windows);
++};
++
++} // namespace
++
++char AArch64StxTrace::ID = 0;
++
++FunctionPass *llvm::createAArch64StxTracePass() {
++  return new AArch64StxTrace();
++}
++
++// adrp x16, word; ldr w16, [x16, word]; cbnz w16, Cold
++void AArch64StxTrace::test(MachineBasicBlock &MBB, MachineBasicBlock &Cold) {
++  BuildMI(&MBB, DebugLoc(), TII->get(AArch64::ADRP), AArch64::X16)
++      .addExternalSymbol(stxtrace::WordName, AArch64II::MO_PAGE);
++  BuildMI(&MBB, DebugLoc(), TII->get(AArch64::LDRWui), AArch64::W16)
++      .addReg(AArch64::X16)
++      .addExternalSymbol(stxtrace::WordName,
++                         AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
++  BuildMI(&MBB, DebugLoc(), TII->get(AArch64::CBNZW))
++      .addReg(AArch64::W16)
++      .addMBB(&Cold);
++}
++
++// Unwind codes for the test's three instructions.
++void AArch64StxTrace::describe(MachineBasicBlock &MBB,
++                               MachineBasicBlock::iterator At,
++                               MachineInstr::MIFlag Flag) {
++  for (unsigned I = 0; I != 3; ++I)
++    BuildMI(MBB, At, DebugLoc(), TII->get(AArch64::SEH_Nop)).setMIFlag(Flag);
++}
++
++// adr x17, Next; b Name
++void AArch64StxTrace::jumpOut(MachineBasicBlock &Cold, MachineBasicBlock &Next,
++                              const char *Name) {
++  Next.setLabelMustBeEmitted();
++  Next.setMachineBlockAddressTaken();
++  BuildMI(&Cold, DebugLoc(), TII->get(AArch64::ADR), AArch64::X17)
++      .addMBB(&Next);
++  auto Jump = BuildMI(&Cold, DebugLoc(), TII->get(AArch64::TCRETURNdi))
++                  .addExternalSymbol(Name)
++                  .addImm(0)
++                  .addReg(AArch64::X17, RegState::Implicit);
++  stxtrace::keepLive(Cold, Next, &Jump);
++}
++
++void AArch64StxTrace::leave(MachineBasicBlock &MBB, MachineInstr &Exit,
++                            bool Windows) {
++  MachineFunction &MF = *MBB.getParent();
++  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
++  // The test would overwrite a target held in x16 or x17. The next event at
++  // this depth closes such a function instead.
++  if (Exit.readsRegister(AArch64::X16, TRI) ||
++      Exit.readsRegister(AArch64::X17, TRI))
++    return;
++  // Windows' unwind codes count an epilogue's instructions up to its return,
++  // so the test goes before the epilogue's end mark, with codes of its own.
++  MachineBasicBlock::iterator At = Exit.getIterator();
++  if (Windows)
++    for (MachineInstr &MI : MBB)
++      if (MI.getOpcode() == AArch64::SEH_EpilogEnd) {
++        describe(MBB, MI, MachineInstr::FrameDestroy);
++        At = MI.getIterator();
++        break;
++      }
++  MachineBasicBlock *Rest = stxtrace::splitBefore(MBB, At);
++  MachineBasicBlock *Cold = stxtrace::addCold(MF, MBB);
++  test(MBB, *Cold);
++  if (Exit.getOpcode() == AArch64::RET) {
++    auto Jump = BuildMI(Cold, DebugLoc(), TII->get(AArch64::TCRETURNdi))
++                    .addExternalSymbol(stxtrace::LeaveName)
++                    .addImm(0);
++    stxtrace::keepLive(*Cold, *Rest, &Jump);
++    return;
++  }
++  jumpOut(*Cold, *Rest, stxtrace::LeaveToName);
++}
++
++bool AArch64StxTrace::runOnMachineFunction(MachineFunction &MF) {
++  stxtrace::checkKernel(MF);
++  if (!stxtrace::wanted(MF))
++    return false;
++  const AArch64Subtarget &ST = MF.getSubtarget<AArch64Subtarget>();
++  TII = ST.getInstrInfo();
++  const bool Windows = MF.hasWinCFI();
++
++  SmallVector<MachineInstr *, 8> Exits;
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : MBB.terminators())
++      if (MI.isReturn() && MI.getOpcode() != AArch64::CLEANUPRET &&
++          MI.getOpcode() != AArch64::CATCHRET)
++        Exits.push_back(&MI);
++  for (MachineInstr *Exit : Exits)
++    leave(*Exit->getParent(), *Exit, Windows);
++
++  MachineBasicBlock &Body = MF.front();
++  MachineBasicBlock *Entry = stxtrace::addEntry(MF);
++  MachineBasicBlock *Cold = stxtrace::addCold(MF, *Entry);
++  test(*Entry, *Cold);
++  // They count the prologue's from the function's start.
++  if (Windows)
++    describe(*Entry, Entry->begin(), MachineInstr::FrameSetup);
++  jumpOut(*Cold, Body, stxtrace::EnterName);
++  MF.RenumberBlocks();
++  return true;
++}
+diff --git a/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp b/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp
+--- a/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp
++++ b/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp
+@@ -930,6 +930,7 @@
+     addPass(createAArch64RedundantCondBranchPass());
+ 
+   addPass(createAArch64A53Fix835769LegacyPass());
++  addPass(createAArch64StxTracePass());
+ 
+   if (TM->getTargetTriple().isOSWindows()) {
+     // Identify valid longjmp targets for Windows Control Flow Guard.
+diff --git a/llvm/lib/Target/AArch64/CMakeLists.txt b/llvm/lib/Target/AArch64/CMakeLists.txt
+--- a/llvm/lib/Target/AArch64/CMakeLists.txt
++++ b/llvm/lib/Target/AArch64/CMakeLists.txt
+@@ -84,6 +84,7 @@
+   AArch64SelectionDAGInfo.cpp
+   AArch64SpeculationHardening.cpp
+   AArch64StackTagging.cpp
++  AArch64StxTrace.cpp
+   AArch64StackTaggingPreRA.cpp
+   AArch64StorePairSuppress.cpp
+   AArch64Subtarget.cpp
+diff --git a/llvm/lib/Target/X86/CMakeLists.txt b/llvm/lib/Target/X86/CMakeLists.txt
+--- a/llvm/lib/Target/X86/CMakeLists.txt
++++ b/llvm/lib/Target/X86/CMakeLists.txt
+@@ -83,6 +83,7 @@
+   X86ShuffleDecodeConstantPool.cpp
+   X86SpeculativeLoadHardening.cpp
+   X86SpeculativeExecutionSideEffectSuppression.cpp
++  X86StxTrace.cpp
+   X86Subtarget.cpp
+   X86SuppressAPXForReloc.cpp
+   X86TargetMachine.cpp
+diff --git a/llvm/lib/Target/X86/X86.h b/llvm/lib/Target/X86/X86.h
+--- a/llvm/lib/Target/X86/X86.h
++++ b/llvm/lib/Target/X86/X86.h
+@@ -342,6 +342,7 @@
+ };
+ 
+ FunctionPass *createX86InsertX87WaitLegacyPass();
++FunctionPass *createX86StxTracePass();
+ 
+ /// This pass optimizes arithmetic based on knowledge that is only used by
+ /// a reduction sequence and is therefore safe to reassociate in interesting
+diff --git a/llvm/lib/Target/X86/X86StxTrace.cpp b/llvm/lib/Target/X86/X86StxTrace.cpp
+new file mode 100644
+--- /dev/null
++++ b/llvm/lib/Target/X86/X86StxTrace.cpp
+@@ -0,0 +1,160 @@
++//===- X86StxTrace.cpp - Function tracing for x86-64 ----------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// See llvm/CodeGen/StxTrace.h. Runs after every pass of addPreEmitPass, so no
++// later pass takes the bookkeeping for an ordinary call.
++//
++//===----------------------------------------------------------------------===//
++
++#include "X86.h"
++#include "X86InstrInfo.h"
++#include "X86Subtarget.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/StxTrace.h"
++
++using namespace llvm;
++
++namespace {
++
++class X86StxTrace : public MachineFunctionPass {
++public:
++  static char ID;
++  X86StxTrace() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override { return "X86 STX function tracing"; }
++  bool runOnMachineFunction(MachineFunction &MF) override;
++
++private:
++  const X86InstrInfo *TII = nullptr;
++
++  void test(MachineBasicBlock &MBB, MachineBasicBlock::iterator At);
++  void loadAddress(MachineBasicBlock &Cold, MachineBasicBlock &Of);
++  void leave(MachineBasicBlock &MBB, MachineInstr &Exit, bool Windows);
++};
++
++} // namespace
++
++char X86StxTrace::ID = 0;
++
++FunctionPass *llvm::createX86StxTracePass() { return new X86StxTrace(); }
++
++// cmpb $0, stx_trace_word(%rip)
++void X86StxTrace::test(MachineBasicBlock &MBB, MachineBasicBlock::iterator At) {
++  BuildMI(MBB, At, DebugLoc(), TII->get(X86::CMP8mi))
++      .addReg(X86::RIP)
++      .addImm(1)
++      .addReg(0)
++      .addExternalSymbol(stxtrace::WordName)
++      .addReg(0)
++      .addImm(0);
++}
++
++// leaq Of(%rip), %r11
++void X86StxTrace::loadAddress(MachineBasicBlock &Cold, MachineBasicBlock &Of) {
++  Of.setLabelMustBeEmitted();
++  Of.setMachineBlockAddressTaken();
++  BuildMI(&Cold, DebugLoc(), TII->get(X86::LEA64r), X86::R11)
++      .addReg(X86::RIP)
++      .addImm(1)
++      .addReg(0)
++      .addMBB(&Of)
++      .addReg(0);
++}
++
++void X86StxTrace::leave(MachineBasicBlock &MBB, MachineInstr &Exit,
++                        bool Windows) {
++  MachineFunction &MF = *MBB.getParent();
++  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
++  MachineBasicBlock::iterator At = Exit.getIterator();
++  const MachineBasicBlock::iterator Epilogue = stxtrace::epilogueOf(MBB, At);
++
++  if (Windows && Epilogue != At) {
++    MachineBasicBlock *Rest = stxtrace::splitBefore(MBB, Epilogue);
++    MachineBasicBlock *Cold = stxtrace::addCold(MF, MBB);
++    test(MBB, MBB.end());
++    BuildMI(&MBB, DebugLoc(), TII->get(X86::JCC_1))
++        .addMBB(Cold)
++        .addImm(X86::COND_NE);
++    BuildMI(Cold, DebugLoc(), TII->get(X86::CALL64pcrel32))
++        .addExternalSymbol(stxtrace::LeaveFrameName);
++    BuildMI(Cold, DebugLoc(), TII->get(X86::JMP_1)).addMBB(Rest);
++    Cold->addSuccessor(Rest);
++    stxtrace::keepLive(*Cold, *Rest, nullptr);
++    return;
++  }
++
++  if (Exit.getOpcode() == X86::RET64) {
++    test(MBB, At);
++    auto Jump = BuildMI(MBB, At, DebugLoc(), TII->get(X86::TAILJMPd64_CC))
++                    .addExternalSymbol(stxtrace::LeaveName)
++                    .addImm(X86::COND_NE);
++    for (const MachineOperand &MO : Exit.operands())
++      if (MO.isReg() && MO.isUse() && MO.getReg())
++        Jump.addReg(MO.getReg(), RegState::Implicit);
++    return;
++  }
++
++  // The bookkeeping would overwrite a target held in r11. The next event at
++  // this depth closes such a function instead.
++  if (Exit.readsRegister(X86::R11, TRI))
++    return;
++  MachineBasicBlock *Rest = stxtrace::splitBefore(MBB, At);
++  MachineBasicBlock *Cold = stxtrace::addCold(MF, MBB);
++  test(MBB, MBB.end());
++  BuildMI(&MBB, DebugLoc(), TII->get(X86::JCC_1))
++      .addMBB(Cold)
++      .addImm(X86::COND_NE);
++  loadAddress(*Cold, *Rest);
++  auto Jump = BuildMI(Cold, DebugLoc(), TII->get(X86::TAILJMPd64))
++                  .addExternalSymbol(stxtrace::LeaveToName)
++                  .addReg(X86::R11, RegState::Implicit);
++  stxtrace::keepLive(*Cold, *Rest, &Jump);
++}
++
++bool X86StxTrace::runOnMachineFunction(MachineFunction &MF) {
++  const X86Subtarget &ST = MF.getSubtarget<X86Subtarget>();
++  stxtrace::checkKernel(MF);
++  if (!ST.is64Bit() || !stxtrace::wanted(MF))
++    return false;
++  TII = ST.getInstrInfo();
++  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
++
++  SmallVector<MachineInstr *, 8> Exits;
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : MBB.terminators()) {
++      if (!MI.isReturn())
++        continue;
++      switch (MI.getOpcode()) {
++      case X86::CLEANUPRET:
++      case X86::CATCHRET:
++        continue; // the end of a Windows handler, not of the function
++      default:
++        // A conditional tail call needs the flags the test would overwrite.
++        if (!MI.readsRegister(X86::EFLAGS, TRI))
++          Exits.push_back(&MI);
++      }
++    }
++  for (MachineInstr *Exit : Exits)
++    leave(*Exit->getParent(), *Exit, ST.isTargetWin64());
++
++  MachineBasicBlock &Body = MF.front();
++  MachineBasicBlock *Entry = stxtrace::addEntry(MF);
++  if (!Body.empty() && Body.front().getOpcode() == X86::ENDBR64)
++    Entry->splice(Entry->end(), &Body, Body.begin());
++  MachineBasicBlock *Cold = stxtrace::addCold(MF, *Entry);
++  test(*Entry, Entry->end());
++  BuildMI(Entry, DebugLoc(), TII->get(X86::JCC_1))
++      .addMBB(Cold)
++      .addImm(X86::COND_NE);
++  loadAddress(*Cold, Body);
++  auto Jump = BuildMI(Cold, DebugLoc(), TII->get(X86::TAILJMPd64))
++                  .addExternalSymbol(stxtrace::EnterName)
++                  .addReg(X86::R11, RegState::Implicit);
++  stxtrace::keepLive(*Cold, Body, &Jump);
++  MF.RenumberBlocks();
++  return true;
++}
+diff --git a/llvm/lib/Target/X86/X86TargetMachine.cpp b/llvm/lib/Target/X86/X86TargetMachine.cpp
+--- a/llvm/lib/Target/X86/X86TargetMachine.cpp
++++ b/llvm/lib/Target/X86/X86TargetMachine.cpp
+@@ -573,6 +573,7 @@
+   }
+   addPass(createX86CompressEVEXLegacyPass());
+   addPass(createX86InsertX87WaitLegacyPass());
++  addPass(createX86StxTracePass());
+ }
+ 
+ void X86PassConfig::addPreEmitPass2() {
