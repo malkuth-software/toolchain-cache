@@ -2,14 +2,15 @@
 
 LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and published here. Each host
 gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
-official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry no code of our own (owner Q8).
+official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry no code of our own (owner Q8), with one
+exception the owner added on 2026-12-22: 0011, the `<arch>-stx-windows-msvc` target.
 
 ## What is here
 
 | path | what |
 | --- | --- |
-| `series.toml` | the source tarball (SHA-256) and the ten patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
-| `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007, 0008 and 0010 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. All ten apply in order to llvmorg-23.1.7 |
+| `series.toml` | the source tarball (SHA-256) and the eleven patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
+| `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007, 0008 and 0010 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. 0011 is ours. All eleven apply in order to llvmorg-23.1.7 |
 | `SHA256SUMS` | the tarball and every patch |
 | `recipe/common.cmake` | the shared CMake cache: AArch64 and X86 only; one shared libLLVM and libclang-cpp that every program, the Clang plugin and the LibTooling tools link; only the programs our builds and gates call; compiler-rt with our sanitizers, libFuzzer and profile; vendor `gf2` |
 | `recipe/macos.cmake`, `linux.cmake`, `windows-mingw.cmake` | one cache per host family |
@@ -48,6 +49,8 @@ turns) as it does today.
   `libc++.dll` and `libunwind.dll`, which go into the package beside them. The MSYS2 build environment
   (cmake, ninja, ccache, python, nsis, git; template_harness `windows_toolchain.json`) stays as it is,
   minus clang, lld and llvm-tools.
+  - The recipe needs a current MSYS2 (`pacman -Syu`, twice): on an older one, installing the bootstrap
+    clang is a partial upgrade and fails on llvm-libs. A private copy of MSYS2 keeps a pinned one untouched.
 - **Second recipe (`bootstrap-mingw.sh`), the full llvm-mingw-style bootstrap.** First a stage-1
   clang+lld from the patched tree. Then a sysroot per machine built by stage 1: mingw-w64 headers, CRT
   and winpthreads at a pinned release, plus compiler-rt builtins, libunwind, libc++abi and libc++ from

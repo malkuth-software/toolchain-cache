@@ -144,3 +144,16 @@ affects = ["macos-arm64", "linux-x64", "linux-arm64"]
 changes_codegen = true
 backport = "clean"
 drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0011-windows-stx.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[clang][CodeGen] The <arch>-stx-windows-msvc target"
+why = "STXlib's own exception runtime on Windows: Microsoft's object ABI with landing pads; other targets' output is unchanged"
+components = ["clang-codegen"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7"
+drop_when = "never: carried to each new base"
