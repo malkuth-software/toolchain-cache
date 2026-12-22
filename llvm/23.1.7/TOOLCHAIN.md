@@ -3,7 +3,10 @@
 LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and published here. Each host
 gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
 official archive, apt.llvm.org, Homebrew or MSYS2's compiler. We patch the compiler as we
-need to: most of the series is upstream fixes, and 0011, the `<arch>-stx-windows-msvc` target, is our own.
+need to: most of the series is upstream fixes; 0011, the `<arch>-stx-windows-msvc` target, is our own.
+The compiler also carries our ManagedThread safe-point pass (`extensions/managed_safepoints`, a
+self-contained copy of STXlib's), built beside LLVM's tree and linked in as a static extension. It acts
+only in units compiled with `-mllvm -managed-safepoints-enable`; every other compile is unchanged.
 
 ## What is here
 
@@ -11,7 +14,8 @@ need to: most of the series is upstream fixes, and 0011, the `<arch>-stx-windows
 | --- | --- |
 | `series.toml` | the source tarball (SHA-256) and the eleven patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
 | `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007, 0008 and 0010 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. 0011 is ours. All eleven apply in order to llvmorg-23.1.7 |
-| `SHA256SUMS` | the tarball and every patch |
+| `extensions/managed_safepoints/` | STXlib's safe-point pass (a copy; SOURCE.md), built as an LLVM external project with `LLVM_STXLIBMANAGEDSAFEPOINTS_LINK_INTO_TOOLS`, so clang, opt and lld's LTO backend run it under `-mllvm -managed-safepoints-enable` on every host, Windows included |
+| `SHA256SUMS` | the tarball, every patch and every extension file |
 | `recipe/common.cmake` | the shared CMake cache: AArch64 and X86 only; one shared libLLVM and libclang-cpp that every program, the Clang plugin and the LibTooling tools link; only the programs our builds and gates call; compiler-rt with our sanitizers, libFuzzer and profile; vendor `gf2` |
 | `recipe/macos.cmake`, `linux.cmake`, `windows-mingw.cmake` | one cache per host family |
 | `recipe/build.sh` | fetch, verify, patch, configure, `ninja distribution`, `install-distribution-stripped`, package, per host |
@@ -27,8 +31,9 @@ twenty, only the programs we call, no flang, MLIR, LLDB, BOLT or Polly, and noth
 
 ## Who builds what
 
-Nothing here runs in CI. A cut is built once per `gf<N>` and published as release `llvm-23.1.7-gf2`
-of this repository, with assets `llvm-23.1.7-gf2-<host>.tar.zst` and `.sha256`.
+Nothing here runs in CI. A cut is built once per `gf<N>` and published as release `llvm-23.1.7-gf<N>`
+of this repository, with assets `llvm-23.1.7-gf<N>-<host>.tar.zst` and `.sha256` (gf1 is published;
+gf2, with patches 0010 and 0011 and the extension, is the next cut).
 
 | host package | built by | where | command | wall time (estimate) |
 | --- | --- | --- | --- | --- |
@@ -98,3 +103,10 @@ Nothing has been built. Checked so far:
 - `test_package.py` passes.
 
 The projected sizes in SIZE.md are projections, and the size gate is what holds the line.
+
+## Inputs
+
+- An earlier sentence here, "The patches carry no code of our own (owner Q8)", added in 26ce324 on
+  2026-12-06, was not an owner ruling; the owner has said they never made it. The rule now is the
+  one stated at the top: the compiler carries our self-contained safe-point pass as a static
+  extension, gated by `-mllvm -managed-safepoints-enable`.
