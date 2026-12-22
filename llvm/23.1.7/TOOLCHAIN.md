@@ -16,6 +16,7 @@ official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry 
 | `recipe/build.sh` | fetch, verify, patch, configure, `ninja distribution`, `install-distribution-stripped`, package, per host |
 | `recipe/package.py` | trims compiler-rt to the host's target and strips its debug information, adds licences and provenance, runs the **size gate** (fails over 350 MB and lists the largest files and directories), then writes `toolchain.json`, the deterministic `.tar.zst` and its `.sha256` |
 | `recipe/patchset.py` | the patch-set digest (source + patches + recipe), which every package's `toolchain.json` and the compiler identity carry |
+| `recipe/msys2_sysroot.py` | the MinGW sysroot the Linux builder compiles the Windows package against, checked against MSYS2's database |
 | `recipe/bootstrap-mingw.sh` | the second Windows recipe: a full llvm-mingw-style bootstrap |
 | `recipe/test_package.py` | the size gate, determinism and series checks (no toolchain needed) |
 
@@ -34,12 +35,11 @@ of this repository, with assets `llvm-23.1.7-gf2-<host>.tar.zst` and `.sha256`.
 | linux-x64-gnu, linux-arm64-gnu | the integrator | the NUC, podman, one `ubuntu:24.04` container: x64 native, then arm64 cross-compiled against Debian multiarch `:arm64` packages with the x64 build's table generators. The x64 build makes compiler-rt for both machines | `recipe/build.sh linux gnu` | see Status |
 | linux-x64-musl, linux-arm64-musl | the integrator | the NUC, podman, one `alpine:3.24` container (arm64 sysroot by `apk --arch aarch64 --root`) | `recipe/build.sh linux musl` | see Status |
 | windows-x64 | the Shadow | MSYS2 CLANG64, MSYS2's clang as bootstrap | `recipe/build.sh windows x64` | ~1-2 h |
-| windows-arm64 | the Shadow (for now) | cross from x64, against a sysroot unpacked from MSYS2's CLANGARM64 packages | `recipe/build.sh windows arm64` (after x64) | about the x64 time |
-| windows-arm64, native | RAVEN, once its disk grows (owner Q3) | MSYS2 CLANGARM64 | `recipe/build.sh windows arm64` in a CLANGARM64 shell | ~2-3 h on 4 vCPU |
+| windows-arm64 | the integrator | the NUC, in the kept gnu container, by the Linux compiler of the same cut against a sysroot unpacked from MSYS2's CLANGARM64 packages | `recipe/build.sh inside windows arm64` | see Status |
 
 A family needs about 70 GB free (two build trees and the source). Delete the trees
 after packing (the default; `KEEP=1` keeps them). RAVEN proves the Windows packages (compile and test
-turns) as it does today, and builds windows-arm64 itself once it has the disk.
+turns) as it does today.
 
 ## The Windows bootstrap
 

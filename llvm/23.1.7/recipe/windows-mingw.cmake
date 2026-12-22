@@ -1,5 +1,5 @@
-# llvm-23.1.7-gf<N> for Windows (owner Q4 (a): MinGW-w64 + libc++), built on
-# the Shadow desktop in MSYS2 CLANG64: cmake -DGF_VENDOR=gf2
+# llvm-23.1.7-gf<N> for Windows (owner Q4 (a): MinGW-w64 + libc++), x64 built on
+# the Shadow desktop in MSYS2 CLANG64, arm64 on the NUC: cmake -DGF_VENDOR=gf2
 # -DGF_ARCH=x86_64|aarch64 [-DGF_CROSS_SYSROOT=<dir> -DGF_NATIVE_TOOLS=<dir>]
 # -C windows-mingw.cmake.
 #
@@ -9,10 +9,9 @@
 # bootstrap environment beside the programs (the full llvm-mingw-style
 # bootstrap, bootstrap-mingw.sh, builds them from this tree instead).
 #
-# aarch64 is cross-compiled on the x64 Shadow against a sysroot unpacked
-# from MSYS2's CLANGARM64 packages (mingw-w64 headers and CRT, winpthreads,
-# libc++), with the x64 build's table generators; RAVEN builds it natively
-# once its disk grows (owner Q3).
+# aarch64 is cross-compiled on the NUC, by the Linux compiler of the same cut,
+# against a sysroot unpacked from MSYS2's CLANGARM64 packages
+# (msys2_sysroot.py), with that Linux build's table generators.
 #
 # No compiler-rt: products target *-pc-windows-msvc with -rtlib=platform
 # (cmake/llvm-windows-msvc.cmake), no Windows CI row uses a sanitizer, and

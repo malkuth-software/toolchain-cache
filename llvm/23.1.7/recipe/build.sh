@@ -10,9 +10,10 @@
 #                                        `inside`, copies the two packages (one native,
 #                                        the other cross-compiled) out
 #   build.sh inside gnu|musl             inside that container
-#   build.sh windows x64|arm64           on the Shadow desktop, in an MSYS2 CLANG64 shell
-#                                        (arm64 cross-compiled there), or arm64 natively
-#                                        on RAVEN in a CLANGARM64 shell once its disk grows
+#   build.sh inside windows arm64|x64    inside the kept gnu container (KEEP=1), after
+#                                        `inside gnu`: the Windows package cross-compiled
+#                                        by the Linux compiler just built
+#   build.sh windows x64                 on the Shadow desktop, in an MSYS2 CLANG64 shell
 #
 # Environment: WORK (default ./work; about 30 GB per build tree, deleted after
 # packing unless KEEP=1), JOBS (default: all cores), LINK_JOBS (default 2 on
@@ -105,7 +106,33 @@ linux)
     [ "${KEEP:-0}" = 1 ] || "$engine" rm -f "$name" >/dev/null
     ;;
 inside)
-    libc=${2:?gnu or musl}
+    libc=${2:?gnu, musl or windows}
+    if [ "$libc" = windows ]; then
+        case "${3:?arm64 or x64}" in
+        arm64) arch=aarch64 repository=clangarm64 ;; x64) arch=x86_64 repository=clang64 ;; *) exit 2 ;;
+        esac
+        case "$(uname -m)" in x86_64) host=x64 ;; aarch64) host=arm64 ;; *) exit 2 ;; esac
+        src="$WORK/src/$top"
+        sysroot="$WORK/sysroot-windows-$3"
+        rm -rf "$sysroot"
+        python3 -B "$here/msys2_sysroot.py" "$arch" "$sysroot"
+        # Our own compiler, in a copy that also has the target's builtins and names its libraries.
+        boot="$WORK/boot-windows-$3"
+        rm -rf "$boot" && cp -a "$WORK/install-$host" "$boot"
+        major=${release%%.*}
+        mkdir -p "$boot/lib/clang/$major/lib/windows"
+        cp "$sysroot/$repository/lib/clang/$major/lib/windows/"libclang_rt.builtins-*.a "$boot/lib/clang/$major/lib/windows/"
+        printf '%s\n' -stdlib=libc++ -rtlib=compiler-rt -unwindlib=libunwind -fuse-ld=lld -Wno-unused-command-line-argument \
+            > "$boot/bin/$arch-w64-windows-gnu.cfg"
+        export PATH="$boot/bin:$PATH"
+        configure_build_install "$src" "$WORK/build-windows-$3" "$WORK/install-windows-$3" windows-mingw.cmake \
+            -DGF_ARCH="$arch" -DGF_CROSS_SYSROOT="$sysroot/$repository" -DGF_NATIVE_TOOLS="$WORK/build-$host/bin" \
+            -DCMAKE_C_COMPILER="$boot/bin/clang" -DCMAKE_CXX_COMPILER="$boot/bin/clang++"
+        pack "$WORK/install-windows-$3" "windows-$3" "$src" "$boot/bin/llvm-strip" \
+            --dll "$sysroot/$repository/bin/libc++.dll" --dll "$sysroot/$repository/bin/libunwind.dll"
+        say "done: $(ls "$OUT"/*.tar.zst 2>/dev/null | tr '\n' ' ')"
+        exit 0
+    fi
     # The machine's own architecture is native, the other is cross-compiled.
     case "$(uname -m)" in
     x86_64) arch=x86_64 host=x64 deb=amd64 other=aarch64 other_host=arm64 other_deb=arm64
@@ -149,42 +176,14 @@ inside)
     [ "${KEEP:-0}" = 1 ] || rm -rf "$WORK/build-arm64" "$WORK/build-x64"
     ;;
 windows)
-    arch=${2:?x64 or arm64}
-    if [ "${MSYSTEM:-}" = CLANGARM64 ] && [ "$arch" = arm64 ]; then
-        # Native on RAVEN (owner Q3: its disk grows for this).
-        pacman -S --needed --noconfirm mingw-w64-clang-aarch64-{clang,lld,cmake,ninja,python} git >/dev/null
-        src=$(prepare_source "$WORK/src")
-        configure_build_install "$src" "$WORK/build-arm64" "$WORK/install-arm64" windows-mingw.cmake \
-            -DGF_ARCH=aarch64 -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-        pack "$WORK/install-arm64" windows-arm64 "$src" "$WORK/install-arm64/bin/llvm-strip.exe" \
-            --dll "$MINGW_PREFIX/bin/libc++.dll" --dll "$MINGW_PREFIX/bin/libunwind.dll"
-        say "done: $(ls "$OUT"/*.tar.zst 2>/dev/null | tr '\n' ' ')"
-        exit 0
-    fi
+    [ "${2:-}" = x64 ] || { echo "build.sh windows: x64 only; arm64 is \`inside windows arm64\`" >&2; exit 2; }
     [ "${MSYSTEM:-}" = CLANG64 ] || { echo "build.sh windows: run in an MSYS2 CLANG64 shell" >&2; exit 2; }
     pacman -S --needed --noconfirm mingw-w64-clang-x86_64-{clang,lld,cmake,ninja,python} git >/dev/null
     src=$(prepare_source "$WORK/src")
-    native="$WORK/install-x64"
-    if [ "$arch" = x64 ] || [ ! -x "$WORK/build-x64/bin/llvm-tblgen.exe" ]; then
-        configure_build_install "$src" "$WORK/build-x64" "$native" windows-mingw.cmake \
-            -DGF_ARCH=x86_64 -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-    fi
-    if [ "$arch" = x64 ]; then
-        pack "$native" windows-x64 "$src" "$native/bin/llvm-strip.exe" \
-            --dll "$MINGW_PREFIX/bin/libc++.dll" --dll "$MINGW_PREFIX/bin/libunwind.dll"
-    else
-        # An aarch64 sysroot from MSYS2's CLANGARM64 packages, unpacked, never installed.
-        sysroot="$WORK/sysroot-arm64"
-        rm -rf "$sysroot" "$WORK/pkg-arm64" && mkdir -p "$sysroot" "$WORK/pkg-arm64"
-        pacman -Sw --noconfirm --cachedir "$WORK/pkg-arm64" \
-            mingw-w64-clang-aarch64-{headers-git,crt-git,winpthreads,libc++,libunwind,compiler-rt} >/dev/null
-        for package in "$WORK"/pkg-arm64/*.pkg.tar.zst; do tar -C "$sysroot" --zstd -xf "$package"; done
-        configure_build_install "$src" "$WORK/build-arm64" "$WORK/install-arm64" windows-mingw.cmake \
-            -DGF_ARCH=aarch64 -DGF_CROSS_SYSROOT="$sysroot/clangarm64" -DGF_NATIVE_TOOLS="$WORK/build-x64/bin" \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-        pack "$WORK/install-arm64" windows-arm64 "$src" "$native/bin/llvm-strip.exe" \
-            --dll "$sysroot/clangarm64/bin/libc++.dll" --dll "$sysroot/clangarm64/bin/libunwind.dll"
-    fi
+    configure_build_install "$src" "$WORK/build-x64" "$WORK/install-x64" windows-mingw.cmake \
+        -DGF_ARCH=x86_64 -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+    pack "$WORK/install-x64" windows-x64 "$src" "$WORK/install-x64/bin/llvm-strip.exe" \
+        --dll "$MINGW_PREFIX/bin/libc++.dll" --dll "$MINGW_PREFIX/bin/libunwind.dll"
     ;;
 *)
     sed -n '2,16p' "$0" >&2
