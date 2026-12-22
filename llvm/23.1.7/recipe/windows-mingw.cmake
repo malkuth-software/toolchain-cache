@@ -1,5 +1,5 @@
 # llvm-23.1.7-gf<N> for Windows (owner Q4 (a): MinGW-w64 + libc++), built on
-# the Shadow desktop in MSYS2 CLANG64: cmake -DGF_VENDOR=gf1
+# the Shadow desktop in MSYS2 CLANG64: cmake -DGF_VENDOR=gf2
 # -DGF_ARCH=x86_64|aarch64 [-DGF_CROSS_SYSROOT=<dir> -DGF_NATIVE_TOOLS=<dir>]
 # -C windows-mingw.cmake.
 #

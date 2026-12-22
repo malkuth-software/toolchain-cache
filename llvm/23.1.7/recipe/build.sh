@@ -4,10 +4,11 @@
 # packages by SHA-256.
 #
 #   build.sh macos                       on the M4 (macos-arm64)
-#   build.sh linux gnu|musl              on the M4: starts a colima container
-#                                        (ubuntu:24.04 or alpine:3.24, aarch64),
-#                                        copies this folder in, runs `inside`, copies
-#                                        the two packages (arm64 native, x64 cross) out
+#   build.sh linux gnu|musl              on the NUC (podman or docker): starts a container
+#                                        (ubuntu:24.04 or alpine:3.24, the machine's own
+#                                        architecture), copies this folder in, runs
+#                                        `inside`, copies the two packages (one native,
+#                                        the other cross-compiled) out
 #   build.sh inside gnu|musl             inside that container
 #   build.sh windows x64|arm64           on the Shadow desktop, in an MSYS2 CLANG64 shell
 #                                        (arm64 cross-compiled there), or arm64 natively
@@ -15,7 +16,7 @@
 #
 # Environment: WORK (default ./work; about 30 GB per build tree, deleted after
 # packing unless KEEP=1), JOBS (default: all cores), LINK_JOBS (default 2 on
-# Linux, for a 16 GiB colima VM), OUT (default $WORK/out).
+# Linux), OUT (default $WORK/out).
 #
 # Every build: download the source tarball, check its SHA-256 (series.toml),
 # check SHA256SUMS (patchset.py --check), unpack, apply series.toml's patches in
@@ -92,52 +93,59 @@ linux)
     libc=${2:?gnu or musl}
     case "$libc" in gnu) image=ubuntu:24.04 ;; musl) image=alpine:3.24 ;; *) exit 2 ;; esac
     name="llvm-$release-$vendor-linux-$libc"
-    docker rm -f "$name" >/dev/null 2>&1 || true
-    docker run -d --name "$name" --platform linux/arm64 "$image" sleep infinity >/dev/null
-    docker exec "$name" mkdir -p /recipe
-    docker cp "$series_dir/." "$name:/recipe/"
-    docker exec -e JOBS="$JOBS" -e LINK_JOBS="${LINK_JOBS:-2}" -e WORK=/work "$name" \
+    engine=$(command -v podman || command -v docker)
+    "$engine" rm -f "$name" >/dev/null 2>&1 || true
+    "$engine" run -d --name "$name" "docker.io/library/$image" sleep infinity >/dev/null
+    "$engine" exec "$name" mkdir -p /recipe
+    "$engine" cp "$series_dir/." "$name:/recipe/"
+    "$engine" exec -e JOBS="$JOBS" -e LINK_JOBS="${LINK_JOBS:-2}" -e KEEP="${KEEP:-0}" -e WORK=/work "$name" \
         sh -c 'command -v bash >/dev/null || apk add --no-cache bash >/dev/null; bash /recipe/recipe/build.sh inside '"$libc"
     mkdir -p "$OUT"
-    docker cp "$name:/work/out/." "$OUT/"
-    [ "${KEEP:-0}" = 1 ] || docker rm -f "$name" >/dev/null
+    "$engine" cp "$name:/work/out/." "$OUT/"
+    [ "${KEEP:-0}" = 1 ] || "$engine" rm -f "$name" >/dev/null
     ;;
 inside)
     libc=${2:?gnu or musl}
+    # The machine's own architecture is native, the other is cross-compiled.
+    case "$(uname -m)" in
+    x86_64) arch=x86_64 host=x64 deb=amd64 other=aarch64 other_host=arm64 other_deb=arm64
+        mirror=http://ports.ubuntu.com/ubuntu-ports/ ;;
+    aarch64) arch=aarch64 host=arm64 deb=arm64 other=x86_64 other_host=x64 other_deb=amd64
+        mirror=http://archive.ubuntu.com/ubuntu/ ;;
+    *) echo "build.sh inside: no recipe for $(uname -m)" >&2; exit 2 ;;
+    esac
     if [ "$libc" = gnu ]; then
-        # The aarch64 builder and an x86_64 sysroot from Debian multiarch packages.
+        # The native builder, and the other machine's sysroot from Debian multiarch packages.
         export DEBIAN_FRONTEND=noninteractive
-        dpkg --add-architecture amd64
-        sed -i 's/^Types: deb$/Types: deb\nArchitectures: arm64/' /etc/apt/sources.list.d/ubuntu.sources
-        printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main universe\nArchitectures: amd64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
-            > /etc/apt/sources.list.d/amd64.sources
+        dpkg --add-architecture "$other_deb"
+        sed -i "s/^Types: deb$/Types: deb\nArchitectures: $deb/" /etc/apt/sources.list.d/ubuntu.sources
+        printf 'Types: deb\nURIs: %s\nSuites: noble noble-updates\nComponents: main universe\nArchitectures: %s\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+            "$mirror" "$other_deb" > /etc/apt/sources.list.d/other.sources
         apt-get update -q
         apt-get install -y -q --no-install-recommends clang lld cmake ninja-build python3 git curl ca-certificates \
-            xz-utils zstd libstdc++-13-dev libc6-dev:amd64 libstdc++-13-dev:amd64 libgcc-13-dev:amd64 \
-            linux-libc-dev:amd64
+            xz-utils zstd libstdc++-13-dev "libc6-dev:$other_deb" "libstdc++-13-dev:$other_deb" \
+            "libgcc-13-dev:$other_deb" "linux-libc-dev:$other_deb"
         cross_sysroot=/
-        native=aarch64-unknown-linux-gnu other=x86_64-unknown-linux-gnu
     else
         apk add --no-cache clang lld cmake ninja python3 git curl xz zstd musl-dev libstdc++-dev g++ linux-headers \
             >/dev/null
-        cross_sysroot=/sysroot-x86_64
-        apk add --no-cache --arch x86_64 --root "$cross_sysroot" --initdb --no-scripts \
-            --keys-dir /etc/apk/keys --repositories-file /etc/apk/repositories \
+        cross_sysroot="/sysroot-$other"
+        apk add --no-cache --arch "$other" --root "$cross_sysroot" --initdb --no-scripts \
+            --keys-dir "/usr/share/apk/keys/$other" --repositories-file /etc/apk/repositories \
             musl-dev libstdc++-dev gcc linux-headers >/dev/null
-        native=aarch64-alpine-linux-musl other=x86_64-alpine-linux-musl
     fi
     src=$(prepare_source "$WORK/src")
-    # Native aarch64, with compiler-rt for both machines.
-    configure_build_install "$src" "$WORK/build-arm64" "$WORK/install-arm64" linux.cmake \
-        -DGF_ARCH=aarch64 -DGF_LIBC="$libc" -DGF_OTHER_SYSROOT="$cross_sysroot" \
+    # Native, with compiler-rt for both machines.
+    configure_build_install "$src" "$WORK/build-$host" "$WORK/install-$host" linux.cmake \
+        -DGF_ARCH="$arch" -DGF_LIBC="$libc" -DGF_OTHER_SYSROOT="$cross_sysroot" \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-    # x86_64, cross-compiled with the native build's table generators.
-    configure_build_install "$src" "$WORK/build-x64" "$WORK/install-x64" linux.cmake \
-        -DGF_ARCH=x86_64 -DGF_LIBC="$libc" -DGF_CROSS_SYSROOT="$cross_sysroot" \
-        -DGF_NATIVE_TOOLS="$WORK/build-arm64/bin" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-    strip="$WORK/install-arm64/bin/llvm-strip"
-    pack "$WORK/install-x64" "linux-x64-$libc" "$src" "$strip" --runtime-from "$WORK/install-arm64"
-    pack "$WORK/install-arm64" "linux-arm64-$libc" "$src" "$strip"
+    # The other machine's, cross-compiled with the native build's table generators.
+    configure_build_install "$src" "$WORK/build-$other_host" "$WORK/install-$other_host" linux.cmake \
+        -DGF_ARCH="$other" -DGF_LIBC="$libc" -DGF_CROSS_SYSROOT="$cross_sysroot" \
+        -DGF_NATIVE_TOOLS="$WORK/build-$host/bin" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+    strip="$WORK/install-$host/bin/llvm-strip"
+    pack "$WORK/install-$other_host" "linux-$other_host-$libc" "$src" "$strip" --runtime-from "$WORK/install-$host"
+    pack "$WORK/install-$host" "linux-$host-$libc" "$src" "$strip"
     [ "${KEEP:-0}" = 1 ] || rm -rf "$WORK/build-arm64" "$WORK/build-x64"
     ;;
 windows)

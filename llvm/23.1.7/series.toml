@@ -1,4 +1,4 @@
-# The gf1 patch series on llvmorg-23.1.7: applied in this order with
+# The gf2 patch series on llvmorg-23.1.7: applied in this order with
 # `git apply`, nothing else (recipe/build.sh). The patch-set digest
 # (recipe/patchset.py) covers the source tarball's SHA-256, every patch
 # file's SHA-256 in this order and every recipe file, so any change is a new
@@ -8,7 +8,7 @@
 # llvm-23.1.7-gf<N>; Q7 one cut on 23.1.7, next base LLVM 25.
 schema = 1
 release = "23.1.7"
-vendor = "gf1"
+vendor = "gf2"
 
 [source]
 url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz"
@@ -130,4 +130,17 @@ components = ["llvm-aarch64"]
 affects = ["windows-arm64"]
 changes_codegen = true
 backport = "manual: the removed CATCHRET expansion has 23.1.7's form (header in the file)"
+drop_when = "LLVM 24"
+
+[[patch]]
+file = "patches/0010-pr224812.patch"
+upstream = "llvm/llvm-project#224812"
+status = "merged-main"
+commit = "758aa4a9246f29af8576fde6f7e8ce9a0317e13b"
+title = "[CodeGen] Avoid sinking EH pad blocks"
+why = "postra-machine-sink moves a copy into a landing pad and overwrites the exception pointer; catches then crash (issue #224802, seen on linux-x64 at -O3)"
+components = ["llvm-codegen"]
+affects = ["macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = true
+backport = "clean"
 drop_when = "LLVM 24"

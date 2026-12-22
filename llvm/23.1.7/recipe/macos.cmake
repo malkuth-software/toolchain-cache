@@ -1,4 +1,4 @@
-# llvm-23.1.7-gf<N> for macos-arm64 (the M4): cmake -DGF_VENDOR=gf1 -C macos.cmake.
+# llvm-23.1.7-gf<N> for macos-arm64 (the M4): cmake -DGF_VENDOR=gf2 -C macos.cmake.
 # Bootstrap compiler: Homebrew llvm@22 or any recent clang; SDK 15.x (owner
 # rule, 2026-12-05); macOS 14 floor (owner Q10: the floors we have now).
 set(GF_EXTRA_COMPONENTS "dsymutil;runtimes" CACHE STRING "")

@@ -42,9 +42,9 @@ foreach(_gf_feature ZLIB ZSTD LIBXML2 LIBEDIT LIBPFM CURL HTTPLIB Z3_SOLVER FFI)
     set(LLVM_ENABLE_${_gf_feature} OFF CACHE BOOL "")
 endforeach()
 
-# The vendor every --version prints ("gf1 clang version 23.1.7",
-# "gf1 LLD 23.1.7"); compiler_identity.py reads the release after it.
-set(GF_VENDOR "gf1" CACHE STRING "llvm-23.1.7-gf<N>: set by build.sh from series.toml")
+# The vendor every --version prints ("gf2 clang version 23.1.7",
+# "gf2 LLD 23.1.7"); compiler_identity.py reads the release after it.
+set(GF_VENDOR "gf2" CACHE STRING "llvm-23.1.7-gf<N>: set by build.sh from series.toml")
 set(CLANG_VENDOR "${GF_VENDOR}" CACHE STRING "")
 set(LLD_VENDOR "${GF_VENDOR}" CACHE STRING "")
 set(PACKAGE_VENDOR "${GF_VENDOR}" CACHE STRING "")
