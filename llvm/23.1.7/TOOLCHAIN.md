@@ -2,8 +2,8 @@
 
 LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and published here. Each host
 gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
-official archive, apt.llvm.org, Homebrew or MSYS2's compiler. The patches carry no code of our own (owner Q8), with one
-exception the owner added on 2026-12-22: 0011, the `<arch>-stx-windows-msvc` target.
+official archive, apt.llvm.org, Homebrew or MSYS2's compiler. We patch the compiler as we
+need to: most of the series is upstream fixes, and 0011, the `<arch>-stx-windows-msvc` target, is our own.
 
 ## What is here
 
