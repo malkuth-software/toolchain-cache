@@ -43,7 +43,7 @@ prepare_source() {
     # $1: the directory to unpack into; prints the patched tree.
     python3 -B "$here/patchset.py" --check
     mkdir -p "$WORK/dl" "$1"
-    tarball="$WORK/dl/$(basename "$url")"
+    local tarball="$WORK/dl/$(basename "$url")"
     [ -f "$tarball" ] || curl -fsSL -o "$tarball" "$url"
     echo "$source_sha  $tarball" | sha256sum -c - >/dev/null 2>&1 ||
         echo "$source_sha  $tarball" | shasum -a 256 -c - >/dev/null
@@ -62,7 +62,7 @@ prepare_source() {
 
 configure_build_install() {
     # $1 source tree, $2 build dir, $3 install prefix, $4 cache file, then extra cmake arguments.
-    src=$1 build=$2 prefix=$3 cache=$4
+    local src=$1 build=$2 prefix=$3 cache=$4
     shift 4
     rm -rf "$build" "$prefix"
     cmake -S "$src/llvm" -B "$build" -G Ninja -DGF_VENDOR="$vendor" -DCMAKE_INSTALL_PREFIX="$prefix" \
@@ -73,7 +73,7 @@ configure_build_install() {
 
 pack() {
     # $1 prefix, $2 host, $3 source tree, $4 strip program, then extra package.py arguments.
-    prefix=$1 host=$2 src=$3 strip=$4
+    local prefix=$1 host=$2 src=$3 strip=$4
     shift 4
     python3 -B "$here/package.py" --prefix "$prefix" --host "$host" --source "$src" --strip "$strip" \
         --out "$OUT" "$@"
