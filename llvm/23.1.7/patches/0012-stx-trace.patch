@@ -4,7 +4,15 @@ and where it leaves, and branch to STXlib's bookkeeping while it is not zero
 (llvm/include/llvm/CodeGen/StxTrace.h). [[clang::stx_untraced]] and
 [[clang::stx_kernel]] keep a function out; an optimized build rejects a
 stx_kernel function that calls one that is not. Without the flag and the
-marks the output for every target is what it was. Applies after 0011.
+marks the output for every target is what it was. The bookkeeping's cold
+blocks stay in their function's own run of code, before any EH funclet; on
+Windows the exit test comes before the epilogue's SEH mark; under
+indirect-branch checks every place the bookkeeping goes on to through the
+scratch register starts with a landing mark (ENDBR64 from this pass; on
+arm64 AArch64BranchTargets, which runs after it, gives BTI to the
+address-taken blocks and the entry). Tests:
+CodeGen/X86/stx-trace-funclets.ll, stx-trace-ibt.ll and
+CodeGen/AArch64/stx-trace-bti.ll. Applies after 0011.
 
 diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
 --- a/clang/include/clang/Basic/Attr.td
@@ -101,7 +109,7 @@ diff --git a/llvm/include/llvm/CodeGen/StxTrace.h b/llvm/include/llvm/CodeGen/St
 new file mode 100644
 --- /dev/null
 +++ b/llvm/include/llvm/CodeGen/StxTrace.h
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,204 @@
 +//===- StxTrace.h - Function tracing shared by the targets ------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -128,6 +136,12 @@ new file mode 100644
 +// Each keeps every register but the scratch registers (r11; x16 and x17);
 +// stx_trace_leave_frame keeps r11 too. The return address is never changed, so
 +// any unwinder walks a traced stack. Functions are paired by stack depth.
++//
++// The bookkeeping's paths sit at the end of their function's own run of code,
++// never after its EH funclets. Every place the bookkeeping goes on to through
++// the scratch register starts with the landing mark when indirect branches
++// are checked (ENDBR64 under -fcf-protection=branch, BTI j under
++// branch-target-enforcement), and a function's own entry mark stays first.
 +//
 +// A function marked stx_kernel is never traced, and its time is its caller's.
 +// The mark is a promise the pass checks on the instructions: it calls only
@@ -228,11 +242,16 @@ new file mode 100644
 +    }
 +}
 +
-+// The first instruction of the epilogue that ends at `Exit`, or `Exit`.
++// The first instruction of the epilogue that ends at `Exit`, or `Exit`: its
++// first frame-destroying instruction, or the target's mark of an epilogue's
++// start (`BeginMark`, which carries no flag) when that comes first, so that
++// the test is body code and every instruction between the marks is the
++// epilogue's own.
 +inline MachineBasicBlock::iterator epilogueOf(MachineBasicBlock &MBB,
-+                                              MachineBasicBlock::iterator Exit) {
++                                              MachineBasicBlock::iterator Exit,
++                                              unsigned BeginMark) {
 +  for (auto I = MBB.begin(); I != Exit; ++I)
-+    if (I->getFlag(MachineInstr::FrameDestroy))
++    if (I->getFlag(MachineInstr::FrameDestroy) || I->getOpcode() == BeginMark)
 +      return I;
 +  return Exit;
 +}
@@ -250,10 +269,18 @@ new file mode 100644
 +  return Entry;
 +}
 +
++// An empty block for the bookkeeping's path out of `From`, placed at the end
++// of From's run of code: before the next EH funclet's entry, or last when no
++// funclet follows. The parent's code thus stays one run, and no cold block
++// falls in a funclet's unwind or state ranges (Windows EH lays the funclets
++// out after their parent). Without funclets this is the function's end.
 +inline MachineBasicBlock *addCold(MachineFunction &MF,
 +                                  MachineBasicBlock &From) {
 +  MachineBasicBlock *Cold = MF.CreateMachineBasicBlock(From.getBasicBlock());
-+  MF.push_back(Cold);
++  MachineFunction::iterator At = std::next(From.getIterator());
++  while (At != MF.end() && !At->isEHFuncletEntry())
++    ++At;
++  MF.insert(At, Cold);
 +  From.addSuccessor(Cold, BranchProbability::getZero());
 +  return Cold;
 +}
@@ -498,7 +525,7 @@ diff --git a/llvm/lib/Target/X86/X86StxTrace.cpp b/llvm/lib/Target/X86/X86StxTra
 new file mode 100644
 --- /dev/null
 +++ b/llvm/lib/Target/X86/X86StxTrace.cpp
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,175 @@
 +//===- X86StxTrace.cpp - Function tracing for x86-64 ----------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -517,6 +544,7 @@ new file mode 100644
 +#include "X86Subtarget.h"
 +#include "llvm/CodeGen/MachineFunctionPass.h"
 +#include "llvm/CodeGen/StxTrace.h"
++#include "llvm/IR/Module.h"
 +
 +using namespace llvm;
 +
@@ -531,6 +559,9 @@ new file mode 100644
 +
 +private:
 +  const X86InstrInfo *TII = nullptr;
++  // Indirect branches are checked (-fcf-protection=branch): every place the
++  // bookkeeping goes on to through r11 starts with ENDBR64.
++  bool Landings = false;
 +
 +  void test(MachineBasicBlock &MBB, MachineBasicBlock::iterator At);
 +  void loadAddress(MachineBasicBlock &Cold, MachineBasicBlock &Of);
@@ -554,10 +585,13 @@ new file mode 100644
 +      .addImm(0);
 +}
 +
-+// leaq Of(%rip), %r11
++// leaq Of(%rip), %r11. The bookkeeping goes on to Of through r11, so under
++// indirect-branch tracking Of starts with ENDBR64.
 +void X86StxTrace::loadAddress(MachineBasicBlock &Cold, MachineBasicBlock &Of) {
 +  Of.setLabelMustBeEmitted();
 +  Of.setMachineBlockAddressTaken();
++  if (Landings && (Of.empty() || Of.front().getOpcode() != X86::ENDBR64))
++    BuildMI(Of, Of.begin(), DebugLoc(), TII->get(X86::ENDBR64));
 +  BuildMI(&Cold, DebugLoc(), TII->get(X86::LEA64r), X86::R11)
 +      .addReg(X86::RIP)
 +      .addImm(1)
@@ -571,7 +605,10 @@ new file mode 100644
 +  MachineFunction &MF = *MBB.getParent();
 +  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
 +  MachineBasicBlock::iterator At = Exit.getIterator();
-+  const MachineBasicBlock::iterator Epilogue = stxtrace::epilogueOf(MBB, At);
++  // On Windows the epilogue begins at its SEH_BeginEpilogue mark, so the test
++  // and the call below are body code, outside .seh_startepilogue.
++  const MachineBasicBlock::iterator Epilogue =
++      stxtrace::epilogueOf(MBB, At, X86::SEH_BeginEpilogue);
 +
 +  if (Windows && Epilogue != At) {
 +    MachineBasicBlock *Rest = stxtrace::splitBefore(MBB, Epilogue);
@@ -623,6 +660,9 @@ new file mode 100644
 +    return false;
 +  TII = ST.getInstrInfo();
 +  const TargetRegisterInfo *TRI = ST.getRegisterInfo();
++  // As X86IndirectBranchTracking decides it.
++  Landings = MF.getFunction().getParent()->getModuleFlag(
++                 "cf-protection-branch") != nullptr;
 +
 +  SmallVector<MachineInstr *, 8> Exits;
 +  for (MachineBasicBlock &MBB : MF)
@@ -642,6 +682,8 @@ new file mode 100644
 +  for (MachineInstr *Exit : Exits)
 +    leave(*Exit->getParent(), *Exit, ST.isTargetWin64());
 +
++  // The function's own ENDBR64 stays its first instruction; Body gets one of
++  // its own below, since the bookkeeping goes on to it through r11.
 +  MachineBasicBlock &Body = MF.front();
 +  MachineBasicBlock *Entry = stxtrace::addEntry(MF);
 +  if (!Body.empty() && Body.front().getOpcode() == X86::ENDBR64)
@@ -670,3 +712,162 @@ diff --git a/llvm/lib/Target/X86/X86TargetMachine.cpp b/llvm/lib/Target/X86/X86T
  }
  
  void X86PassConfig::addPreEmitPass2() {
+diff --git a/llvm/test/CodeGen/AArch64/stx-trace-bti.ll b/llvm/test/CodeGen/AArch64/stx-trace-bti.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/stx-trace-bti.ll
+@@ -0,0 +1,36 @@
++; -fstx-trace under branch-target enforcement. The class: every place the
++; bookkeeping goes on to through x17 (the body after the entry test, the tail
++; call after an exit test) starts with BTI j, and the function's own landing
++; pad stays its first instruction.
++; Negative control: the NOBTI run, the same module without the
++; branch-target-enforcement flag, is traced and has no BTI at all.
++; RUN: llc -mtriple=aarch64-unknown-linux-gnu -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefix=BTI
++; RUN: sed 's/"branch-target-enforcement"/"no-enforcement"/' %s | llc -mtriple=aarch64-unknown-linux-gnu -O2 -asm-verbose=false -stx-trace-smallest=0 | FileCheck %s --check-prefix=NOBTI
++
++declare void @g()
++declare void @h()
++
++; BTI-LABEL: tail:
++; BTI:       {{bti c|hint #34}}
++; BTI-NEXT:  adrp x16, stx_trace_word
++; BTI:       cbnz w16,
++; BTI-NEXT:  [[BODY:\.LBB[0-9]+_[0-9]+]]:
++; BTI-NEXT:  {{bti j|hint #36}}
++; BTI:       cbnz w16,
++; BTI-NEXT:  [[REST:\.LBB[0-9]+_[0-9]+]]:
++; BTI-NEXT:  {{bti j|hint #36}}
++; BTI-NEXT:  b g
++; BTI-DAG:   adr x17, [[REST]]
++; BTI-DAG:   adr x17, [[BODY]]
++; NOBTI-LABEL: tail:
++; NOBTI-NOT: {{bti|hint #3[2468]}}
++; NOBTI:     b stx_trace_enter
++; NOBTI-NOT: {{bti|hint #3[2468]}}
++define void @tail() "stx-trace" {
++  call void @h()
++  tail call void @g()
++  ret void
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 8, !"branch-target-enforcement", i32 1}
+diff --git a/llvm/test/CodeGen/X86/stx-trace-funclets.ll b/llvm/test/CodeGen/X86/stx-trace-funclets.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/stx-trace-funclets.ll
+@@ -0,0 +1,71 @@
++; -fstx-trace in a function with Windows EH funclets (x86_64-pc-windows-msvc).
++; The class: the bookkeeping's cold blocks stay in the parent's own run of
++; code, before its .seh_endproc and outside every funclet's range, no call in
++; a traced function is left trailing (no int3 after it), and the exit test is
++; body code, before .seh_startepilogue.
++; Negative controls: @untraced, the same function without "stx-trace", has no
++; bookkeeping; the OFF run, where nothing is large enough to trace, has none
++; in either function. Before this patch's cure the cold blocks followed the
++; funclet, which the PC checks after "?dtor$" refuse.
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefix=PC
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=100000 -stx-trace-smallest-loop=100000 < %s | FileCheck %s --check-prefix=OFF
++
++declare void @may_throw()
++declare void @print()
++declare void @release()
++declare i32 @__CxxFrameHandler3(...)
++
++; PC-LABEL: traced:
++; PC:       cmpb $0, stx_trace_word(%rip)
++; PC-NEXT:  jne
++; PC:       callq print
++; PC-NOT:   int3
++; PC-NOT:   .seh_startepilogue
++; PC:       cmpb $0, stx_trace_word(%rip)
++; PC-NEXT:  jne
++; PC-NEXT:  .LBB{{[0-9]+_[0-9]+}}:
++; PC-NEXT:  .seh_startepilogue
++; PC-NOT:   int3
++; PC:       retq
++; PC-NOT:   int3
++; PC-DAG:   callq stx_trace_leave_frame
++; PC-DAG:   jmp stx_trace_enter
++; PC-NOT:   int3
++; PC:       .seh_endproc
++; PC:       "?dtor${{.*}}":
++; PC-NOT:   stx_trace
++; PC:       .seh_endproc
++; OFF-LABEL: traced:
++; OFF-NOT:  stx_trace
++; OFF:      .seh_endproc
++define i32 @traced() personality ptr @__CxxFrameHandler3 "stx-trace" {
++entry:
++  invoke void @may_throw() to label %cont unwind label %cleanup
++cont:
++  call void @print()
++  ret i32 0
++cleanup:
++  %pad = cleanuppad within none []
++  call void @release() [ "funclet"(token %pad) ]
++  cleanupret from %pad unwind to caller
++}
++
++; PC-LABEL: untraced:
++; PC-NOT:   stx_trace
++; PC:       .seh_endproc
++; PC-NOT:   stx_trace
++; PC:       .seh_endproc
++; OFF-LABEL: untraced:
++; OFF-NOT:  stx_trace
++; OFF:      .seh_endproc
++define i32 @untraced() personality ptr @__CxxFrameHandler3 {
++entry:
++  invoke void @may_throw() to label %cont unwind label %cleanup
++cont:
++  call void @print()
++  ret i32 0
++cleanup:
++  %pad = cleanuppad within none []
++  call void @release() [ "funclet"(token %pad) ]
++  cleanupret from %pad unwind to caller
++}
+diff --git a/llvm/test/CodeGen/X86/stx-trace-ibt.ll b/llvm/test/CodeGen/X86/stx-trace-ibt.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/stx-trace-ibt.ll
+@@ -0,0 +1,37 @@
++; -fstx-trace under indirect-branch tracking (-fcf-protection=branch). The
++; class: every place the bookkeeping goes on to through r11 (the body after
++; the entry test, the tail call after an exit test) starts with ENDBR64, and
++; the function's own ENDBR64 stays its first instruction.
++; Negative control: the NOIBT run, the same module without the
++; cf-protection-branch flag, is traced and has no ENDBR64 at all.
++; RUN: llc -mtriple=x86_64-unknown-linux-gnu -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefix=IBT
++; RUN: sed 's/"cf-protection-branch"/"no-protection"/' %s | llc -mtriple=x86_64-unknown-linux-gnu -O2 -asm-verbose=false -stx-trace-smallest=0 | FileCheck %s --check-prefix=NOIBT
++
++declare void @g()
++declare void @h()
++
++; IBT-LABEL: tail:
++; IBT:       endbr64
++; IBT-NEXT:  cmpb $0, stx_trace_word(%rip)
++; IBT-NEXT:  jne
++; IBT-NEXT:  [[BODY:\.LBB[0-9]+_[0-9]+]]:
++; IBT-NEXT:  endbr64
++; IBT:       cmpb $0, stx_trace_word(%rip)
++; IBT-NEXT:  jne
++; IBT-NEXT:  [[REST:\.LBB[0-9]+_[0-9]+]]:
++; IBT-NEXT:  endbr64
++; IBT-NEXT:  jmp g
++; IBT-DAG:   leaq [[REST]](%rip), %r11
++; IBT-DAG:   leaq [[BODY]](%rip), %r11
++; NOIBT-LABEL: tail:
++; NOIBT-NOT: endbr64
++; NOIBT:     jmp stx_trace_enter
++; NOIBT-NOT: endbr64
++define void @tail() "stx-trace" {
++  call void @h()
++  tail call void @g()
++  ret void
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 8, !"cf-protection-branch", i32 1}
