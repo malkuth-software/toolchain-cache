@@ -4,15 +4,17 @@ and where it leaves, and branch to STXlib's bookkeeping while it is not zero
 (llvm/include/llvm/CodeGen/StxTrace.h). [[clang::stx_untraced]] and
 [[clang::stx_kernel]] keep a function out; an optimized build rejects a
 stx_kernel function that calls one that is not. Without the flag and the
-marks the output for every target is what it was. The bookkeeping's cold
-blocks stay in their function's own run of code, before any EH funclet; on
-Windows the exit test comes before the epilogue's SEH mark; under
-indirect-branch checks every place the bookkeeping goes on to through the
-scratch register starts with a landing mark (ENDBR64 from this pass; on
-arm64 AArch64BranchTargets, which runs after it, gives BTI to the
-address-taken blocks and the entry). Tests:
-CodeGen/X86/stx-trace-funclets.ll, stx-trace-ibt.ll and
-CodeGen/AArch64/stx-trace-bti.ll. Applies after 0011.
+marks the output for every target is what it was. The entry
+test goes in the function's own first block, whose instructions move to a
+new body block, so whatever names the first block (a CATCHRET's parent, the
+parent EH scope) still names the entry. On Windows the exit test comes
+before the epilogue's SEH mark. Under indirect-branch checks every place the
+bookkeeping goes on to through the scratch register starts with a landing
+mark (ENDBR64 from this pass; on arm64 AArch64BranchTargets, which runs
+after it, gives BTI to the address-taken blocks and the entry). Tests:
+CodeGen/X86/stx-trace-catchret-color.ll and its AArch64 twin,
+stx-trace-funclets.ll, stx-trace-ibt.ll and CodeGen/AArch64/stx-trace-bti.ll.
+Applies after 0011.
 
 diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
 --- a/clang/include/clang/Basic/Attr.td
@@ -109,7 +111,7 @@ diff --git a/llvm/include/llvm/CodeGen/StxTrace.h b/llvm/include/llvm/CodeGen/St
 new file mode 100644
 --- /dev/null
 +++ b/llvm/include/llvm/CodeGen/StxTrace.h
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,217 @@
 +//===- StxTrace.h - Function tracing shared by the targets ------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -137,11 +139,13 @@ new file mode 100644
 +// stx_trace_leave_frame keeps r11 too. The return address is never changed, so
 +// any unwinder walks a traced stack. Functions are paired by stack depth.
 +//
-+// The bookkeeping's paths sit at the end of their function's own run of code,
-+// never after its EH funclets. Every place the bookkeeping goes on to through
-+// the scratch register starts with the landing mark when indirect branches
-+// are checked (ENDBR64 under -fcf-protection=branch, BTI j under
-+// branch-target-enforcement), and a function's own entry mark stays first.
++// The entry test is in the function's own first block, whose instructions
++// move to a new body block, so every fact keyed on the first block stays
++// true. Every place the bookkeeping goes on to through the scratch register
++// starts with the landing mark when indirect branches are checked (ENDBR64
++// under -fcf-protection=branch, from this pass; BTI under
++// branch-target-enforcement, from AArch64BranchTargets after it), and a
++// function's own entry mark stays first.
 +//
 +// A function marked stx_kernel is never traced, and its time is its caller's.
 +// The mark is a promise the pass checks on the instructions: it calls only
@@ -256,31 +260,42 @@ new file mode 100644
 +  return Exit;
 +}
 +
-+// Puts an empty block before the function's first, with its live registers.
-+inline MachineBasicBlock *addEntry(MachineFunction &MF) {
-+  MachineBasicBlock &Body = MF.front();
-+  MachineBasicBlock *Entry = MF.CreateMachineBasicBlock(Body.getBasicBlock());
-+  MF.insert(MF.begin(), Entry);
-+  for (const auto &Live : Body.liveins())
-+    Entry->addLiveIn(Live);
-+  Entry->addSuccessor(&Body, BranchProbability::getOne());
-+  Body.setLabelMustBeEmitted();
-+  Body.setMachineBlockAddressTaken();
-+  return Entry;
++// Moves the first block's instructions, from `From` on, to a new block after
++// it, the body, and returns the body. The first block keeps its identity and
++// will hold the entry test, so whatever names the function's first block
++// still names its entry: a CATCHRET's parent operand, and the parent scope
++// that getEHScopeMembership and FuncletLayout take from MF.front(). (A new
++// first block in front of the old one made a catch's continuation a scope of
++// its own, and FuncletLayout then cut its fall-through to the return.)
++// Branches to the first block, which the IR's entry never has, go on to the
++// body.
++inline MachineBasicBlock *addBody(MachineFunction &MF,
++                                  MachineBasicBlock::iterator From) {
++  MachineBasicBlock &Entry = MF.front();
++  MachineBasicBlock *Body = MF.CreateMachineBasicBlock(Entry.getBasicBlock());
++  MF.insert(std::next(Entry.getIterator()), Body);
++  SmallVector<MachineBasicBlock *, 4> Preds(Entry.predecessors());
++  for (MachineBasicBlock *Pred : Preds)
++    if (Pred != &Entry)
++      Pred->ReplaceUsesOfBlockWith(&Entry, Body);
++  Body->splice(Body->begin(), &Entry, From, Entry.end());
++  for (const auto &Live : Entry.liveins())
++    Body->addLiveIn(Live);
++  Body->transferSuccessorsAndUpdatePHIs(&Entry);
++  Entry.addSuccessor(Body, BranchProbability::getOne());
++  Body->setLabelMustBeEmitted();
++  Body->setMachineBlockAddressTaken();
++  return Body;
 +}
 +
-+// An empty block for the bookkeeping's path out of `From`, placed at the end
-+// of From's run of code: before the next EH funclet's entry, or last when no
-+// funclet follows. The parent's code thus stays one run, and no cold block
-+// falls in a funclet's unwind or state ranges (Windows EH lays the funclets
-+// out after their parent). Without funclets this is the function's end.
++// An empty block for the bookkeeping's path out of `From`, at the function's
++// end. On Windows EH targets FuncletLayout, which runs later, moves it into
++// From's scope with the rest of the parent's code: it is reached only by a
++// branch and leaves by a jump, so no fall-through depends on where it lands.
 +inline MachineBasicBlock *addCold(MachineFunction &MF,
 +                                  MachineBasicBlock &From) {
 +  MachineBasicBlock *Cold = MF.CreateMachineBasicBlock(From.getBasicBlock());
-+  MachineFunction::iterator At = std::next(From.getIterator());
-+  while (At != MF.end() && !At->isEHFuncletEntry())
-+    ++At;
-+  MF.insert(At, Cold);
++  MF.push_back(Cold);
 +  From.addSuccessor(Cold, BranchProbability::getZero());
 +  return Cold;
 +}
@@ -329,7 +344,7 @@ diff --git a/llvm/lib/Target/AArch64/AArch64StxTrace.cpp b/llvm/lib/Target/AArch
 new file mode 100644
 --- /dev/null
 +++ b/llvm/lib/Target/AArch64/AArch64StxTrace.cpp
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,151 @@
 +//===- AArch64StxTrace.cpp - Function tracing for arm64 -------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -466,13 +481,17 @@ new file mode 100644
 +  for (MachineInstr *Exit : Exits)
 +    leave(*Exit->getParent(), *Exit, Windows);
 +
-+  MachineBasicBlock &Body = MF.front();
-+  MachineBasicBlock *Entry = stxtrace::addEntry(MF);
-+  MachineBasicBlock *Cold = stxtrace::addCold(MF, *Entry);
-+  test(*Entry, *Cold);
++  // The test goes in the function's own first block, so whatever names it
++  // (a CATCHRET's parent, the parent EH scope) still names the entry; its
++  // instructions move to Body. AArch64BranchTargets, after this pass, gives
++  // the entry its BTI c and Body, which is address-taken, its BTI j.
++  MachineBasicBlock &Entry = MF.front();
++  MachineBasicBlock &Body = *stxtrace::addBody(MF, Entry.begin());
++  MachineBasicBlock *Cold = stxtrace::addCold(MF, Entry);
++  test(Entry, *Cold);
 +  // They count the prologue's from the function's start.
 +  if (Windows)
-+    describe(*Entry, Entry->begin(), MachineInstr::FrameSetup);
++    describe(Entry, Entry.begin(), MachineInstr::FrameSetup);
 +  jumpOut(*Cold, Body, stxtrace::EnterName);
 +  MF.RenumberBlocks();
 +  return true;
@@ -525,7 +544,7 @@ diff --git a/llvm/lib/Target/X86/X86StxTrace.cpp b/llvm/lib/Target/X86/X86StxTra
 new file mode 100644
 --- /dev/null
 +++ b/llvm/lib/Target/X86/X86StxTrace.cpp
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,178 @@
 +//===- X86StxTrace.cpp - Function tracing for x86-64 ----------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -682,15 +701,18 @@ new file mode 100644
 +  for (MachineInstr *Exit : Exits)
 +    leave(*Exit->getParent(), *Exit, ST.isTargetWin64());
 +
-+  // The function's own ENDBR64 stays its first instruction; Body gets one of
-+  // its own below, since the bookkeeping goes on to it through r11.
-+  MachineBasicBlock &Body = MF.front();
-+  MachineBasicBlock *Entry = stxtrace::addEntry(MF);
-+  if (!Body.empty() && Body.front().getOpcode() == X86::ENDBR64)
-+    Entry->splice(Entry->end(), &Body, Body.begin());
-+  MachineBasicBlock *Cold = stxtrace::addCold(MF, *Entry);
-+  test(*Entry, Entry->end());
-+  BuildMI(Entry, DebugLoc(), TII->get(X86::JCC_1))
++  // The test goes in the function's own first block, after its ENDBR64,
++  // which stays the first instruction; the rest moves to Body, which gets an
++  // ENDBR64 of its own (loadAddress), since the bookkeeping goes on to it
++  // through r11.
++  MachineBasicBlock &Entry = MF.front();
++  MachineBasicBlock::iterator From = Entry.begin();
++  if (From != Entry.end() && From->getOpcode() == X86::ENDBR64)
++    ++From;
++  MachineBasicBlock &Body = *stxtrace::addBody(MF, From);
++  MachineBasicBlock *Cold = stxtrace::addCold(MF, Entry);
++  test(Entry, Entry.end());
++  BuildMI(&Entry, DebugLoc(), TII->get(X86::JCC_1))
 +      .addMBB(Cold)
 +      .addImm(X86::COND_NE);
 +  loadAddress(*Cold, Body);
@@ -722,7 +744,7 @@ new file mode 100644
 +; call after an exit test) starts with BTI j, and the function's own landing
 +; pad stays its first instruction.
 +; Negative control: the NOBTI run, the same module without the
-+; branch-target-enforcement flag, is traced and has no BTI at all.
++; branch-target-enforcement flag and attribute, is traced and has no BTI.
 +; RUN: llc -mtriple=aarch64-unknown-linux-gnu -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefix=BTI
 +; RUN: sed 's/"branch-target-enforcement"/"no-enforcement"/' %s | llc -mtriple=aarch64-unknown-linux-gnu -O2 -asm-verbose=false -stx-trace-smallest=0 | FileCheck %s --check-prefix=NOBTI
 +
@@ -745,7 +767,7 @@ new file mode 100644
 +; NOBTI-NOT: {{bti|hint #3[2468]}}
 +; NOBTI:     b stx_trace_enter
 +; NOBTI-NOT: {{bti|hint #3[2468]}}
-+define void @tail() "stx-trace" {
++define void @tail() "stx-trace" "branch-target-enforcement" {
 +  call void @h()
 +  tail call void @g()
 +  ret void
@@ -765,8 +787,8 @@ new file mode 100644
 +; body code, before .seh_startepilogue.
 +; Negative controls: @untraced, the same function without "stx-trace", has no
 +; bookkeeping; the OFF run, where nothing is large enough to trace, has none
-+; in either function. Before this patch's cure the cold blocks followed the
-+; funclet, which the PC checks after "?dtor$" refuse.
++; in either function. The class of a catch's continuation losing its way to
++; the return is stx-trace-catchret-color.ll's.
 +; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefix=PC
 +; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=100000 -stx-trace-smallest-loop=100000 < %s | FileCheck %s --check-prefix=OFF
 +
@@ -798,7 +820,7 @@ new file mode 100644
 +; OFF-LABEL: traced:
 +; OFF-NOT:  stx_trace
 +; OFF:      .seh_endproc
-+define i32 @traced() personality ptr @__CxxFrameHandler3 "stx-trace" {
++define i32 @traced() "stx-trace" personality ptr @__CxxFrameHandler3 {
 +entry:
 +  invoke void @may_throw() to label %cont unwind label %cleanup
 +cont:
@@ -871,3 +893,99 @@ new file mode 100644
 +
 +!llvm.module.flags = !{!0}
 +!0 = !{i32 8, !"cf-protection-branch", i32 1}
+diff --git a/llvm/test/CodeGen/AArch64/stx-trace-catchret-color-arm64.ll b/llvm/test/CodeGen/AArch64/stx-trace-catchret-color-arm64.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/stx-trace-catchret-color-arm64.ll
+@@ -0,0 +1,39 @@
++;; The AArch64 twin of CodeGen/X86/stx-trace-catchret-color.ll, on
++;; aarch64-pc-windows-msvc, whose EH uses funclets too: traced, the catch's
++;; continuation %after still reaches the return, with no funclet, brk or end
++;; of the parent's code between them.
++;; Negative controls: the OFF run (nothing traced) passes the same checks;
++;; the old 0012's addEntry fails the TRACED run if the shape reproduces here.
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefixes=CHECK,TRACED
++; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=100000 -stx-trace-smallest-loop=100000 < %s | FileCheck %s --check-prefixes=CHECK,OFF
++
++declare void @may_throw()
++declare void @handled()
++declare void @normal()
++declare i32 @__CxxFrameHandler3(...)
++
++; CHECK-LABEL: f:
++; TRACED:      adrp x16, stx_trace_word
++; OFF-NOT:     stx_trace
++; CHECK:       bl handled
++; CHECK-NOT:   {{brk|\?catch\$|\.seh_endproc|\.seh_endfunclet}}
++; CHECK:       ret
++define i32 @f() "stx-trace" personality ptr @__CxxFrameHandler3 {
++entry:
++  invoke void @may_throw() to label %ok unwind label %cs, !prof !0
++ok:
++  call void @normal()
++  br label %exit
++cs:
++  %s = catchswitch within none [label %catch] unwind to caller
++catch:
++  %p = catchpad within %s [ptr null, i32 64, ptr null]
++  catchret from %p to label %after
++after:
++  call void @handled()
++  br label %exit
++exit:
++  ret i32 0
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
+diff --git a/llvm/test/CodeGen/X86/stx-trace-catchret-color.ll b/llvm/test/CodeGen/X86/stx-trace-catchret-color.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/stx-trace-catchret-color.ll
+@@ -0,0 +1,47 @@
++;; -fstx-trace on a Windows EH function (x86_64-pc-windows-msvc). The class:
++;; tracing keeps every fact keyed on the function's first block. A CATCHRET
++;; names its parent scope by that block, and getEHScopeMembership and
++;; FuncletLayout take the parent from MF.front(); if the entry test went in a
++;; new block in front, the catch's continuation became a scope of its own,
++;; FuncletLayout moved it after the parent, and %after's call ended the
++;; parent's code (int3 after it, no return).
++;; Here the branch weights make block placement lay %after out to fall
++;; through to %exit. Traced, %after must still reach the return with no int3
++;; and nothing ending the parent between them.
++;; Negative controls: the OFF run (nothing traced) passes the same checks;
++;; the old 0012, whose addEntry put a new block in front, fails the TRACED
++;; run (the Shadow's 2026-12-24 case, reduced on the NUC).
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=0 < %s | FileCheck %s --check-prefixes=CHECK,TRACED
++; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -asm-verbose=false -stx-trace-smallest=100000 -stx-trace-smallest-loop=100000 < %s | FileCheck %s --check-prefixes=CHECK,OFF
++
++declare void @may_throw()
++declare void @handled()
++declare void @normal()
++declare i32 @__CxxFrameHandler3(...)
++
++; CHECK-LABEL: f:
++; TRACED:      cmpb $0, stx_trace_word(%rip)
++; OFF-NOT:     stx_trace
++; CHECK:       callq handled
++; CHECK-NOT:   {{int3|jmp|\.seh_endproc|\?catch\$}}
++; CHECK:       retq
++; CHECK:       .seh_endproc
++define i32 @f() "stx-trace" personality ptr @__CxxFrameHandler3 {
++entry:
++  invoke void @may_throw() to label %ok unwind label %cs, !prof !0
++ok:
++  call void @normal()
++  br label %exit
++cs:
++  %s = catchswitch within none [label %catch] unwind to caller
++catch:
++  %p = catchpad within %s [ptr null, i32 64, ptr null]
++  catchret from %p to label %after
++after:
++  call void @handled()
++  br label %exit
++exit:
++  ret i32 0
++}
++
++!0 = !{!"branch_weights", i32 1, i32 1000}
