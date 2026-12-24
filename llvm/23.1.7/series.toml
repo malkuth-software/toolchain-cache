@@ -1,4 +1,4 @@
-# The gf2 patch series on llvmorg-23.1.7 (gf2: gf1 with 0010 to 0012 and the
+# The gf2 patch series on llvmorg-23.1.7 (gf2: gf1 with 0010 to 0020 and the
 # built-in safe-point extension, extensions/): applied in this order with
 # `git apply`, nothing else (recipe/build.sh). The patch-set digest
 # (recipe/patchset.py) covers the source tarball's SHA-256, every patch
@@ -184,3 +184,94 @@ affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-ar
 changes_codegen = true
 backport = "written against 23.1.7"
 drop_when = "upstream orders them"
+
+[[patch]]
+file = "patches/0014-smallvector-push-back.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[ADT] SmallVector: read the size once in trivially copyable push_back"
+why = "Clang reads a value once where it read it again after a store or call that could not change it; with 0014 to 0020 Clang ran about 0.5% fewer instructions and 0.9% fewer cycles over twelve files on the M4, with stock's objects byte for byte"
+components = ["llvm-adt"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0013"
+drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0015-builtin-id-attributes.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[AST] FunctionDecl::getBuiltinID: fetch the attribute list once"
+why = "part of the set measured with 0014: a value read once where Clang read it again after a store or call that could not change it; the objects Clang makes are unchanged"
+components = ["clang-ast"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0014"
+drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0016-smallvector-append.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[ADT] SmallVector: read the size once in append"
+why = "part of the set measured with 0014: a value read once where Clang read it again after a store or call that could not change it; the objects Clang makes are unchanged"
+components = ["llvm-adt"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0015"
+drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0017-smallvector-emplace-back.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[ADT] SmallVector: read the size once in emplace_back and non-trivial push_back"
+why = "part of the set measured with 0014: a value read once where Clang read it again after a store or call that could not change it; the objects Clang makes are unchanged"
+components = ["llvm-adt"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0016"
+drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0018-smallvector-swap.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[ADT] SmallVector: read sizes and buffers once in swap"
+why = "part of the set measured with 0014: a value read once where Clang read it again after a store or call that could not change it; the objects Clang makes are unchanged"
+components = ["llvm-adt"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0017"
+drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0019-token-is-annotation-inline.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[Basic] Define tok::isAnnotation inline"
+why = "part of the set measured with 0014: a value read once where Clang read it again after a store or call that could not change it; the objects Clang makes are unchanged"
+components = ["clang-basic"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0018"
+drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0020-profile-kinds-once.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[AST] Profile: read the exception kind and argument kind once"
+why = "part of the set measured with 0014: a value read once where Clang read it again after a store or call that could not change it; the objects Clang makes are unchanged"
+components = ["clang-ast"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0019"
+drop_when = "upstream reads it once"

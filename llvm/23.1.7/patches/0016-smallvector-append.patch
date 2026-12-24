@@ -1,0 +1,39 @@
+Our own, from the speed fixes measured for STX.Build (stx_analysis, branch patches, 19a3bd6, bootstrap/patches/03-append.diff). SmallVector: read the size once in append.
+
+append(range) and append(N, Elt) re-read the size after the copy or fill.
+Read it once (before reserve, which keeps it) and write at
+begin() + Count.
+
+The compiler's output is unchanged: only Clang's own speed. Applies after 0015.
+
+diff --git a/llvm/include/llvm/ADT/SmallVector.h b/llvm/include/llvm/ADT/SmallVector.h
+index 2dca3e4..dabaa36 100644
+--- a/llvm/include/llvm/ADT/SmallVector.h
++++ b/llvm/include/llvm/ADT/SmallVector.h
+@@ -704,9 +704,11 @@ public:
+     if constexpr (HasIteratorTag<ItTy, std::forward_iterator_tag>::value) {
+       this->assertSafeToAddRange(in_start, in_end);
+       size_type NumInputs = std::distance(in_start, in_end);
+-      this->reserve(this->size() + NumInputs);
+-      this->uninitialized_copy(in_start, in_end, this->end());
+-      this->set_size(this->size() + NumInputs);
++      // Read the size once: reserving and copying do not change it.
++      const size_t Count = this->size();
++      this->reserve(Count + NumInputs);
++      this->uninitialized_copy(in_start, in_end, this->begin() + Count);
++      this->set_size(Count + NumInputs);
+     } else {
+       // Input iterator, we can't know ahead how many elements we'll add.
+       for (; in_start != in_end; ++in_start)
+@@ -717,8 +719,9 @@ public:
+   /// Append \p NumInputs copies of \p Elt to the end.
+   void append(size_type NumInputs, ValueParamT Elt) {
+     const T *EltPtr = this->reserveForParamAndGetAddress(Elt, NumInputs);
+-    std::uninitialized_fill_n(this->end(), NumInputs, *EltPtr);
+-    this->set_size(this->size() + NumInputs);
++    const size_t Count = this->size();
++    std::uninitialized_fill_n(this->begin() + Count, NumInputs, *EltPtr);
++    this->set_size(Count + NumInputs);
+   }
+ 
+   void append(std::initializer_list<T> IL) {

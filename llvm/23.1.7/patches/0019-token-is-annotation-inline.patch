@@ -1,0 +1,52 @@
+Our own, from the speed fixes measured for STX.Build (stx_analysis, branch patches, 19a3bd6, bootstrap/patches/06-annotation.diff). Define tok::isAnnotation inline.
+
+It was an out-of-line call, so callers reloaded the token after it.
+The body is unchanged.
+
+The compiler's output is unchanged: only Clang's own speed. Applies after 0018.
+
+diff --git a/clang/include/clang/Basic/TokenKinds.h b/clang/include/clang/Basic/TokenKinds.h
+index 89b2d43..cab7380 100644
+--- a/clang/include/clang/Basic/TokenKinds.h
++++ b/clang/include/clang/Basic/TokenKinds.h
+@@ -155,8 +155,17 @@ inline bool isLiteral(TokenKind K) {
+   return isInLiteralRange;
+ }
+ 
+-/// Return true if this is any of tok::annot_* kinds.
+-bool isAnnotation(TokenKind K);
++/// Return true if this is any of tok::annot_* kinds. Defined here so that
++/// callers see that it reads nothing but \p K.
++inline bool isAnnotation(TokenKind K) {
++  switch (K) {
++#define ANNOTATION(X) case annot_ ## X: return true;
++#include "clang/Basic/TokenKinds.def"
++  default:
++    break;
++  }
++  return false;
++}
+ 
+ /// Return true if this is an annotation token representing a pragma.
+ bool isPragmaAnnotation(TokenKind K);
+diff --git a/clang/lib/Basic/TokenKinds.cpp b/clang/lib/Basic/TokenKinds.cpp
+index a5b8c99..8bed11f 100644
+--- a/clang/lib/Basic/TokenKinds.cpp
++++ b/clang/lib/Basic/TokenKinds.cpp
+@@ -67,16 +67,6 @@ const char *tok::getPPKeywordSpelling(tok::PPKeywordKind Kind) {
+   return nullptr;
+ }
+ 
+-bool tok::isAnnotation(TokenKind Kind) {
+-  switch (Kind) {
+-#define ANNOTATION(X) case annot_ ## X: return true;
+-#include "clang/Basic/TokenKinds.def"
+-  default:
+-    break;
+-  }
+-  return false;
+-}
+-
+ bool tok::isPragmaAnnotation(TokenKind Kind) {
+   switch (Kind) {
+ #define PRAGMA_ANNOTATION(X) case annot_ ## X: return true;

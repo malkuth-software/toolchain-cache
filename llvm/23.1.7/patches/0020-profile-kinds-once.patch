@@ -1,0 +1,53 @@
+Our own, from the speed fixes measured for STX.Build (stx_analysis, branch patches, 19a3bd6, bootstrap/patches/07-profile.diff). Profile: read the exception kind and argument kind once.
+
+FunctionProtoType::Profile read epi.ExceptionSpec.Type up to five times
+between pushes into ID; TemplateArgument::Profile read getKind() twice
+around one. Neither object is part of ID.
+
+The compiler's output is unchanged: only Clang's own speed. Applies after 0019.
+
+diff --git a/clang/lib/AST/TemplateBase.cpp b/clang/lib/AST/TemplateBase.cpp
+index a5e0dde..f024c77 100644
+--- a/clang/lib/AST/TemplateBase.cpp
++++ b/clang/lib/AST/TemplateBase.cpp
+@@ -390,8 +390,10 @@ QualType TemplateArgument::getNonTypeTemplateArgumentType() const {
+ 
+ void TemplateArgument::Profile(llvm::FoldingSetNodeID &ID,
+                                const ASTContext &Context) const {
+-  ID.AddInteger(getKind());
+-  switch (getKind()) {
++  // This argument is not part of ID: read its kind once.
++  const ArgKind Kind = getKind();
++  ID.AddInteger(Kind);
++  switch (Kind) {
+   case Null:
+     break;
+ 
+diff --git a/clang/lib/AST/Type.cpp b/clang/lib/AST/Type.cpp
+index 42d1487..a194a09 100644
+--- a/clang/lib/AST/Type.cpp
++++ b/clang/lib/AST/Type.cpp
+@@ -4049,16 +4049,17 @@ void FunctionProtoType::Profile(llvm::FoldingSetNodeID &ID, QualType Result,
+   assert(!(unsigned(epi.Variadic) & ~1) && !(unsigned(epi.RefQualifier) & ~3) &&
+          !(unsigned(epi.ExceptionSpec.Type) & ~15) &&
+          "Values larger than expected.");
+-  ID.AddInteger(unsigned(epi.Variadic) + (epi.RefQualifier << 1) +
+-                (epi.ExceptionSpec.Type << 3));
++  // epi is not part of ID, so adding to ID leaves it unchanged: read the
++  // exception specification kind once.
++  const ExceptionSpecificationType EST = epi.ExceptionSpec.Type;
++  ID.AddInteger(unsigned(epi.Variadic) + (epi.RefQualifier << 1) + (EST << 3));
+   ID.Add(epi.TypeQuals);
+-  if (epi.ExceptionSpec.Type == EST_Dynamic) {
++  if (EST == EST_Dynamic) {
+     for (QualType Ex : epi.ExceptionSpec.Exceptions)
+       ID.AddPointer(Ex.getAsOpaquePtr());
+-  } else if (isComputedNoexcept(epi.ExceptionSpec.Type)) {
++  } else if (isComputedNoexcept(EST)) {
+     epi.ExceptionSpec.NoexceptExpr->Profile(ID, Context, Canonical);
+-  } else if (epi.ExceptionSpec.Type == EST_Uninstantiated ||
+-             epi.ExceptionSpec.Type == EST_Unevaluated) {
++  } else if (EST == EST_Uninstantiated || EST == EST_Unevaluated) {
+     ID.AddPointer(epi.ExceptionSpec.SourceDecl->getCanonicalDecl());
+   }
+   if (epi.ExtParameterInfos) {

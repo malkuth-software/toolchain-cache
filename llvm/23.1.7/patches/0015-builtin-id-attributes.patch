@@ -1,0 +1,48 @@
+Our own, from the speed fixes measured for STX.Build (stx_analysis, branch patches, 19a3bd6, bootstrap/patches/02-builtinid.diff). FunctionDecl::getBuiltinID: fetch the attribute list once.
+
+Each getAttr/hasAttr re-tested HasAttrs and called getAttrs(), an
+out-of-line map lookup, up to six times. Return 0 when there are no
+attributes, else fetch the list once and use getSpecificAttr /
+hasSpecificAttr on it.
+
+The compiler's output is unchanged: only Clang's own speed. Applies after 0014.
+
+diff --git a/clang/lib/AST/Decl.cpp b/clang/lib/AST/Decl.cpp
+index 5a76a72..cb0b7f5 100644
+--- a/clang/lib/AST/Decl.cpp
++++ b/clang/lib/AST/Decl.cpp
+@@ -3740,13 +3740,19 @@ FunctionDecl *FunctionDecl::getCanonicalDecl() { return getFirstDecl(); }
+ /// functions as their wrapped builtins. This shouldn't be done in general, but
+ /// it's useful in Sema to diagnose calls to wrappers based on their semantics.
+ unsigned FunctionDecl::getBuiltinID(bool ConsiderWrapperFunctions) const {
++  // A builtin carries one of the attributes below. Fetch the attribute list
++  // once: nothing between here and its last use changes it.
++  if (!hasAttrs())
++    return 0;
++  const AttrVec &Attrs = getAttrs();
++
+   unsigned BuiltinID = 0;
+ 
+-  if (const auto *ABAA = getAttr<ArmBuiltinAliasAttr>()) {
++  if (const auto *ABAA = getSpecificAttr<ArmBuiltinAliasAttr>(Attrs)) {
+     BuiltinID = ABAA->getBuiltinName()->getBuiltinID();
+-  } else if (const auto *BAA = getAttr<BuiltinAliasAttr>()) {
++  } else if (const auto *BAA = getSpecificAttr<BuiltinAliasAttr>(Attrs)) {
+     BuiltinID = BAA->getBuiltinName()->getBuiltinID();
+-  } else if (const auto *A = getAttr<BuiltinAttr>()) {
++  } else if (const auto *A = getSpecificAttr<BuiltinAttr>(Attrs)) {
+     BuiltinID = A->getID();
+   }
+ 
+@@ -3755,8 +3761,9 @@ unsigned FunctionDecl::getBuiltinID(bool ConsiderWrapperFunctions) const {
+ 
+   // If the function is marked "overloadable", it has a different mangled name
+   // and is not the C library function.
+-  if (!ConsiderWrapperFunctions && hasAttr<OverloadableAttr>() &&
+-      (!hasAttr<ArmBuiltinAliasAttr>() && !hasAttr<BuiltinAliasAttr>()))
++  if (!ConsiderWrapperFunctions && hasSpecificAttr<OverloadableAttr>(Attrs) &&
++      (!hasSpecificAttr<ArmBuiltinAliasAttr>(Attrs) &&
++       !hasSpecificAttr<BuiltinAliasAttr>(Attrs)))
+     return 0;
+ 
+   if (getASTContext().getLangOpts().CPlusPlus &&
