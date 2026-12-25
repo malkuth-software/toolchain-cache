@@ -4,17 +4,17 @@ LLVM 23.1.7 with the patches in `series.toml`, built on our own hosts and publis
 gets one package of at most 350 MB unpacked. CI imports these packages by SHA-256 instead of LLVM's
 official archive, apt.llvm.org, Homebrew or MSYS2's compiler. We patch the compiler as we
 need to: most of the series is upstream fixes; 0011, the `<arch>-stx-windows-msvc` target, and
-0012, function tracing (`-fstx-trace`), are our own, and so is 0013, which makes clang built on any host vectorize alike. 0014 to 0020 are ours too: seven places where Clang read a value again after a store or call that could not change it (SmallVector, FunctionDecl::getBuiltinID, tok::isAnnotation, the Profile functions), which make Clang itself faster and its objects no different.
+0012, function tracing (`-fstx-trace`), are our own, and so is 0013, which makes clang built on any host vectorize alike. 0014 to 0020 are ours too: seven places where Clang read a value again after a store or call that could not change it (SmallVector, FunctionDecl::getBuiltinID, tok::isAnnotation, the Profile functions), which make Clang itself faster and its objects no different. 0021 is a test of the safe-point extension below.
 The compiler also carries our ManagedThread safe-point pass (`extensions/managed_safepoints`, a
 self-contained copy of STXlib's), built beside LLVM's tree and linked in as a static extension. It acts
-only in units compiled with `-mllvm -managed-safepoints-enable`; every other compile is unchanged.
+only in units compiled with `-mllvm -managed-safepoints-enable`, and only then do its passes join a pipeline: every other compile runs LLVM's own pipelines, unchanged.
 
 ## What is here
 
 | path | what |
 | --- | --- |
-| `series.toml` | the source tarball (SHA-256) and the twenty patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
-| `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007, 0008 and 0010 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. 0011 to 0020 are ours. All twenty apply in order to llvmorg-23.1.7 |
+| `series.toml` | the source tarball (SHA-256) and the twenty-one patches, in order, each with its upstream PR, commit, status, reason, components, affected hosts and backport note |
+| `patches/` | the patch files. 0001 is the open upstream PR's head. 0002-0005, 0007, 0008 and 0010 are upstream commits applied unchanged. 0006 and 0009 are manual backports, each with a header saying what was resolved. 0011 to 0021 are ours. All twenty-one apply in order to llvmorg-23.1.7 |
 | `extensions/managed_safepoints/` | STXlib's safe-point pass (a copy; SOURCE.md), built as an LLVM external project with `LLVM_STXLIBMANAGEDSAFEPOINTS_LINK_INTO_TOOLS`, so clang, opt and lld's LTO backend run it under `-mllvm -managed-safepoints-enable` on every host, Windows included |
 | `SHA256SUMS` | the tarball, every patch and every extension file |
 | `recipe/common.cmake` | the shared CMake cache: AArch64 and X86 only; one shared libLLVM and libclang-cpp that every program, the Clang plugin and the LibTooling tools link; only the programs our builds and gates call; compiler-rt with our sanitizers, libFuzzer and profile; vendor `gf2` |
@@ -34,7 +34,7 @@ twenty, only the programs we call, no flang, MLIR, LLDB, BOLT or Polly, and noth
 
 Nothing here runs in CI. A cut is built once per `gf<N>` and published as release `llvm-23.1.7-gf<N>`
 of this repository, with assets `llvm-23.1.7-gf<N>-<host>.tar.zst` and `.sha256` (gf1 is published;
-gf2, with patches 0010 to 0020 and the extension, is the next cut).
+gf2, with patches 0010 to 0021 and the extension, is the next cut).
 
 | host package | built by | where | command | wall time (estimate) |
 | --- | --- | --- | --- | --- |

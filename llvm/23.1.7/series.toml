@@ -1,4 +1,4 @@
-# The gf2 patch series on llvmorg-23.1.7 (gf2: gf1 with 0010 to 0020 and the
+# The gf2 patch series on llvmorg-23.1.7 (gf2: gf1 with 0010 to 0021 and the
 # built-in safe-point extension, extensions/): applied in this order with
 # `git apply`, nothing else (recipe/build.sh). The patch-set digest
 # (recipe/patchset.py) covers the source tarball's SHA-256, every patch
@@ -275,3 +275,16 @@ affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-ar
 changes_codegen = false
 backport = "written against 23.1.7 after 0001 to 0019"
 drop_when = "upstream reads it once"
+
+[[patch]]
+file = "patches/0021-managed-safepoints-pipeline-test.patch"
+upstream = "none: our own"
+status = "ours"
+commit = ""
+title = "[test] The built-in safe-point passes join a pipeline only when enabled"
+why = "a lit test only: with -managed-safepoints-enable off the default, pre-link and LTO pipelines are LLVM's own; with it on the unit pipelines tag and instrument and the LTO backends instrument"
+components = ["llvm-test"]
+affects = ["windows-x64", "windows-arm64", "macos-arm64", "linux-x64", "linux-arm64"]
+changes_codegen = false
+backport = "written against 23.1.7 after 0001 to 0020; needs the extension built in"
+drop_when = "the extension leaves the toolchain"
