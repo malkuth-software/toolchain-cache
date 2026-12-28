@@ -73,7 +73,7 @@ configure_build_install() {
 
 pack() {
     # $1 prefix, $2 host, $3 source tree, $4 strip program, then extra package.py arguments.
-    prefix=$1 host=$2 src=$3 strip=$4
+    local prefix=$1 host=$2 src=$3 strip=$4
     shift 4
     python3 -B "$here/package.py" --prefix "$prefix" --host "$host" --source "$src" --strip "$strip" \
         --out "$OUT" "$@"
