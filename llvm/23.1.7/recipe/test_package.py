@@ -53,9 +53,9 @@ class PackTests(unittest.TestCase):
                 asset: Path = package.pack(prefix, Path(directory) / round_ / 'out', 'linux-x64-gnu', 10 ** 6)
                 digests.append(hashlib.sha256(asset.read_bytes()).hexdigest())
                 manifest: dict[str, object] = json.loads((prefix / 'toolchain.json').read_text(encoding='utf-8'))
-                self.assertEqual((manifest['release'], manifest['vendor']), ('23.1.7', 'gf1'))
+                self.assertEqual((manifest['release'], manifest['vendor']), ('23.1.7', 'gf2'))
                 self.assertEqual(manifest['patchset'], patchset.digest())
-                self.assertEqual(asset.name, 'llvm-23.1.7-gf1-linux-x64-gnu.tar.zst')
+                self.assertEqual(asset.name, 'llvm-23.1.7-gf2-linux-x64-gnu.tar.zst')
         self.assertEqual(digests[0], digests[1])
 
 

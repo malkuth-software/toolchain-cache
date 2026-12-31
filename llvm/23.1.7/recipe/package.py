@@ -18,6 +18,14 @@ linux-arm64-musl, windows-x64 or windows-arm64. Steps, in place on --prefix:
    share/llvm-gf/.
 3. Windows: the runtime DLLs the programs load (--dll: libc++.dll,
    libunwind.dll from the bootstrap environment, or from bootstrap-mingw.sh).
+   Elsewhere: the versioned names CMake's Compiler/Clang-FindBinUtils.cmake
+   looks for before the plain one (llvm-ar, llvm-ranlib, clang-scan-deps as
+   <tool>-<major>.<minor>, <tool>-<major>, <tool><major>), as links to the
+   package's own program. find_program tries each name in every directory
+   before the next name, so without them a stock LLVM of the same major on
+   PATH (clang-scan-deps-23 in /usr/local/bin) wins over the package's
+   unversioned program beside the compiler. Windows LLVM installs carry no
+   versioned names, so there is nothing there for the package's to win over.
 4. The size gate: the package's files (links counted once, as a link)
    must total at most --budget-mb MB (10^6 bytes; owner, 2026-12-06: "350mb
    at most"). Over it, the step fails and lists the 25 largest files and the
@@ -77,9 +85,15 @@ def trim_runtimes(prefix: Path, host: str, runtime_from: Path | None, strip: str
     keep: str = TRIPLES[host]
     if not keep:
         return
-    lib: Path = resource_lib(prefix)
-    if runtime_from is not None:
-        source: Path = resource_lib(runtime_from) / keep
+    lib: Path
+    if runtime_from is None:
+        lib = resource_lib(prefix)
+    else:
+        # A cross-compiled toolchain installs no compiler-rt, so it has no such directory yet.
+        native: Path = resource_lib(runtime_from)
+        lib = prefix / 'lib' / 'clang' / native.parent.name / 'lib'
+        lib.mkdir(parents=True, exist_ok=True)
+        source: Path = native / keep
         if not source.is_dir():
             raise PackageError(f'{source} is missing: the native build makes the cross package\'s compiler-rt')
         shutil.rmtree(lib / keep, ignore_errors=True)
@@ -119,6 +133,25 @@ def add_dlls(prefix: Path, dlls: list[str]) -> None:
         if not path.is_file():
             raise PackageError(f'no runtime DLL {path}')
         shutil.copyfile(path, prefix / 'bin' / path.name)
+
+
+VERSIONED_TOOLS: tuple[str, ...] = ('llvm-ar', 'llvm-ranlib', 'clang-scan-deps')
+
+
+def add_versioned_names(prefix: Path, host: str, release: str) -> None:
+    if host.startswith('windows-'):
+        return
+    major, minor = release.split('.')[:2]
+    tool: str
+    for tool in VERSIONED_TOOLS:
+        if not (prefix / 'bin' / tool).exists():
+            raise PackageError(f'no bin/{tool} to give its versioned names')
+        name: str
+        for name in (f'{tool}-{major}.{minor}', f'{tool}-{major}', f'{tool}{major}'):
+            link: Path = prefix / 'bin' / name
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(tool)
 
 
 def sizes(prefix: Path) -> dict[str, int]:
@@ -215,6 +248,8 @@ def main(argv: list[str]) -> int:
         trim_runtimes(arguments.prefix, arguments.host, arguments.runtime_from, arguments.strip)
         add_provenance(arguments.prefix, arguments.source)
         add_dlls(arguments.prefix, arguments.dll)
+        add_versioned_names(arguments.prefix, arguments.host,
+                            str(tomllib.loads((SERIES_DIR / 'series.toml').read_text(encoding='utf-8'))['release']))
         pack(arguments.prefix, arguments.out, arguments.host, arguments.budget_mb * MEGABYTE)
     except PackageError as error:
         print('package: ' + str(error), file=sys.stderr)

@@ -5,8 +5,11 @@ expansion"). Resolved: the CATCHRET expansion removed from
 AArch64InstrInfo::expandPostRAPseudo has 23.1.7's form (its ADRP/ADD
 carry no MO_PAGE flags); 23.1.7's AArch64MCInstLower ignores target flags
 on block operands, so the upstream EmitLoweredCatchRet code (with flags)
-lowers the same as before. ISelLowering and the new test applied
-unchanged. Checked: applies after 0001-0008.
+lowers the same as before. ISelLowering applied unchanged. The new
+test takes 23.1.7's forms: the ADD prints without :lo12: (the object
+checks that both adds carry IMAGE_REL_ARM64_PAGEOFFSET_12A) and the
+MIR run stops after postrapseudos, 23.1.7's name for the pass.
+Checked: applies after 0001-0008.
 
 diff --git a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
 index 8198a05..8c5b0f9 100644
@@ -88,25 +91,40 @@ index ce055fd..a46cc03 100644
    if (M.getStackProtectorGuard() == "sysreg") {
 diff --git a/llvm/test/CodeGen/AArch64/wineh-catchret-preserve-x0.ll b/llvm/test/CodeGen/AArch64/wineh-catchret-preserve-x0.ll
 new file mode 100644
-index 0000000..ecbe95c
 --- /dev/null
 +++ b/llvm/test/CodeGen/AArch64/wineh-catchret-preserve-x0.ll
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,96 @@
 +; RUN: llc -O1 -verify-machineinstrs -mtriple=aarch64-pc-windows-msvc %s -o - | FileCheck %s
-+; RUN: llc -O1 -stop-after=post-ra-pseudos -mtriple=aarch64-pc-windows-msvc %s -o - | FileCheck %s --check-prefix=MIR
++; RUN: llc -O1 -mtriple=aarch64-pc-windows-msvc -filetype=obj %s -o %t.obj
++; RUN: llvm-objdump -dr %t.obj | FileCheck %s --check-prefix=OBJ
++; RUN: llc -O1 -stop-after=postrapseudos -mtriple=aarch64-pc-windows-msvc %s -o - | FileCheck %s --check-prefix=MIR
 +
 +; The catch return target is passed in x0, so the payload returned by
 +; get_payload in x0 must be preserved before that register is reused.
 +; CHECK:      // %after1
 +; CHECK-NEXT: mov [[PAYLOAD1:x[0-9]+]], x0
 +; CHECK-NEXT: adrp x0, [[DEST:.LBB0_[0-9]+]]
-+; CHECK-NEXT: add x0, x0, :lo12:[[DEST]]
++; CHECK-NEXT: add x0, x0, [[DEST]]
 +; CHECK-NEXT: stur [[PAYLOAD1]], [x29, #-8]
 +; CHECK:      // %after2
 +; CHECK-NEXT: mov [[PAYLOAD2:x[0-9]+]], x0
 +; CHECK-NEXT: adrp x0, [[DEST]]
-+; CHECK-NEXT: add x0, x0, :lo12:[[DEST]]
++; CHECK-NEXT: add x0, x0, [[DEST]]
 +; CHECK-NEXT: stur [[PAYLOAD2]], [x29, #-8]
++
++; 23.1.7 prints the ADD of a block address without :lo12: (its
++; AArch64MCInstLower drops target flags on block operands); the object
++; shows that both adds still carry the page-offset relocation.
++; OBJ:      mov x{{[0-9]+}}, x0
++; OBJ-NEXT: adrp x0,
++; OBJ-NEXT: IMAGE_REL_ARM64_PAGEBASE_REL21 .text
++; OBJ-NEXT: add x0, x0,
++; OBJ-NEXT: IMAGE_REL_ARM64_PAGEOFFSET_12A .text
++; OBJ:      mov x{{[0-9]+}}, x0
++; OBJ-NEXT: adrp x0,
++; OBJ-NEXT: IMAGE_REL_ARM64_PAGEBASE_REL21 .text
++; OBJ-NEXT: add x0, x0,
++; OBJ-NEXT: IMAGE_REL_ARM64_PAGEOFFSET_12A .text
 +
 +; Keep the destination live through the epilogue inserted before CATCHRET.
 +; MIR-COUNT-2: CATCHRET {{.*}}implicit $x0

@@ -1,0 +1,5 @@
+# Patches are hashed byte for byte (SHA256SUMS) and applied with git apply: never
+# convert their line endings, whatever core.autocrlf says (Git for Windows defaults to true).
+*.patch -text
+# Shell scripts run under bash, which rejects CR line endings.
+*.sh text eol=lf

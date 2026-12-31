@@ -1,0 +1,197 @@
+The one patch of our own in this series. Adds the target
+<arch>-stx-windows-msvc: Microsoft's C++ object ABI (names, layouts, RTTI,
+calls) with ordinary landing pads and a runtime supplied by the program
+(__cxa_allocate_exception, __stx_throw, __stx_rethrow,
+__cxa_begin_catch, __cxa_end_catch, __stx_personality_v1) instead of
+funclets and __CxxFrameHandler3. Every change is behind the vendor name
+"stx" in the triple: output for every other target is byte for byte what it
+was without the patch. Checked: applies after 0001-0010.
+
+diff --git a/clang/lib/CodeGen/CGCXXABI.h b/clang/lib/CodeGen/CGCXXABI.h
+--- a/clang/lib/CodeGen/CGCXXABI.h
++++ b/clang/lib/CodeGen/CGCXXABI.h
+@@ -679,6 +679,15 @@
+ /// Creates an Itanium-family ABI.
+ CGCXXABI *CreateItaniumCXXABI(CodeGenModule &CGM);
+ 
++/// windows-stx: the Microsoft C++ object ABI with STXlib's exceptions
++/// (ordinary landing pads, no funclets). Spelled <arch>-stx-windows-msvc.
++inline bool usesStxExceptions(const llvm::Triple &T) {
++  return T.isWindowsMSVCEnvironment() && T.getVendorName() == "stx";
++}
++
++/// Begins a catch reached through a landing pad (the Itanium form).
++void emitLandingPadBeginCatch(CodeGenFunction &CGF, const CXXCatchStmt *S);
++
+ /// Creates a Microsoft-family ABI.
+ CGCXXABI *CreateMicrosoftCXXABI(CodeGenModule &CGM);
+ 
+diff --git a/clang/lib/CodeGen/CGCleanup.h b/clang/lib/CodeGen/CGCleanup.h
+--- a/clang/lib/CodeGen/CGCleanup.h
++++ b/clang/lib/CodeGen/CGCleanup.h
+@@ -693,6 +693,7 @@
+   static const EHPersonality GNU_Wasm_CPlusPlus;
+   static const EHPersonality XL_CPlusPlus;
+   static const EHPersonality ZOS_CPlusPlus;
++  static const EHPersonality STX_CPlusPlus;
+ 
+   /// Does this personality use landingpads or the family of pad instructions
+   /// designed to form funclets?
+diff --git a/clang/lib/CodeGen/CGDecl.cpp b/clang/lib/CodeGen/CGDecl.cpp
+--- a/clang/lib/CodeGen/CGDecl.cpp
++++ b/clang/lib/CodeGen/CGDecl.cpp
+@@ -1616,7 +1616,8 @@
+       // the catch parameter starts in the catchpad instruction, and we can't
+       // insert code in those basic blocks.
+       bool IsMSCatchParam =
+-          D.isExceptionVariable() && getTarget().getCXXABI().isMicrosoft();
++          D.isExceptionVariable() && getTarget().getCXXABI().isMicrosoft() &&
++          !usesStxExceptions(getTarget().getTriple());
+ 
+       // Emit a lifetime intrinsic if meaningful. There's no point in doing this
+       // if we don't have a valid insertion point (?).
+diff --git a/clang/lib/CodeGen/CGException.cpp b/clang/lib/CodeGen/CGException.cpp
+--- a/clang/lib/CodeGen/CGException.cpp
++++ b/clang/lib/CodeGen/CGException.cpp
+@@ -124,6 +124,8 @@
+ const EHPersonality
+ EHPersonality::MSVC_CxxFrameHandler3 = { "__CxxFrameHandler3", nullptr };
+ const EHPersonality
++EHPersonality::STX_CPlusPlus = { "__stx_personality_v1", nullptr };
++const EHPersonality
+ EHPersonality::GNU_Wasm_CPlusPlus = { "__gxx_wasm_personality_v0", nullptr };
+ const EHPersonality EHPersonality::XL_CPlusPlus = {"__xlcxx_personality_v1",
+                                                    nullptr};
+@@ -133,6 +135,8 @@
+ static const EHPersonality &getCPersonality(const TargetInfo &Target,
+                                             const CodeGenOptions &CGOpts) {
+   const llvm::Triple &T = Target.getTriple();
++  if (usesStxExceptions(T))
++    return EHPersonality::STX_CPlusPlus;
+   if (T.isWindowsMSVCEnvironment())
+     return EHPersonality::MSVC_CxxFrameHandler3;
+   if (CGOpts.hasSjLjExceptions())
+@@ -178,6 +182,8 @@
+ static const EHPersonality &getCXXPersonality(const TargetInfo &Target,
+                                               const CodeGenOptions &CGOpts) {
+   const llvm::Triple &T = Target.getTriple();
++  if (usesStxExceptions(T))
++    return EHPersonality::STX_CPlusPlus;
+   if (T.isWindowsMSVCEnvironment())
+     return EHPersonality::MSVC_CxxFrameHandler3;
+   if (T.isOSAIX())
+diff --git a/clang/lib/CodeGen/ItaniumCXXABI.cpp b/clang/lib/CodeGen/ItaniumCXXABI.cpp
+--- a/clang/lib/CodeGen/ItaniumCXXABI.cpp
++++ b/clang/lib/CodeGen/ItaniumCXXABI.cpp
+@@ -5154,6 +5154,11 @@
+ /// calling __cxa_begin_catch.
+ void ItaniumCXXABI::emitBeginCatch(CodeGenFunction &CGF,
+                                    const CXXCatchStmt *S) {
++  emitLandingPadBeginCatch(CGF, S);
++}
++
++void CodeGen::emitLandingPadBeginCatch(CodeGenFunction &CGF,
++                                       const CXXCatchStmt *S) {
+   // We have to be very careful with the ordering of cleanups here:
+   //   C++ [except.throw]p4:
+   //     The destruction [of the exception temporary] occurs
+diff --git a/clang/lib/CodeGen/MicrosoftCXXABI.cpp b/clang/lib/CodeGen/MicrosoftCXXABI.cpp
+--- a/clang/lib/CodeGen/MicrosoftCXXABI.cpp
++++ b/clang/lib/CodeGen/MicrosoftCXXABI.cpp
+@@ -140,6 +140,8 @@
+ 
+   /// MSVC needs an extra flag to indicate a catchall.
+   CatchTypeInfo getCatchAllTypeInfo() override {
++    if (usesStxExceptions(CGM.getTarget().getTriple()))
++      return CatchTypeInfo{nullptr, 0};
+     // For -EHa catch(...) must handle HW exception
+     // Adjective = HT_IsStdDotDot (0x40), only catch C++ exceptions
+     if (getContext().getLangOpts().EHAsynch)
+@@ -926,6 +928,16 @@
+ }
+ 
+ void MicrosoftCXXABI::emitRethrow(CodeGenFunction &CGF, bool isNoReturn) {
++  if (usesStxExceptions(CGM.getTarget().getTriple())) {
++    llvm::FunctionCallee Rethrow = CGM.CreateRuntimeFunction(
++        llvm::FunctionType::get(CGM.VoidTy, /*isVarArg=*/false),
++        "__stx_rethrow");
++    if (isNoReturn)
++      CGF.EmitNoreturnRuntimeCallOrInvoke(Rethrow, {});
++    else
++      CGF.EmitRuntimeCallOrInvoke(Rethrow);
++    return;
++  }
+   llvm::Value *Args[] = {llvm::ConstantPointerNull::get(CGM.Int8PtrTy),
+                          llvm::ConstantPointerNull::get(CGM.DefaultPtrTy)};
+   llvm::FunctionCallee Fn = getThrowFn();
+@@ -937,6 +949,10 @@
+ 
+ void MicrosoftCXXABI::emitBeginCatch(CodeGenFunction &CGF,
+                                      const CXXCatchStmt *S) {
++  if (usesStxExceptions(CGM.getTarget().getTriple())) {
++    emitLandingPadBeginCatch(CGF, S);
++    return;
++  }
+   // In the MS ABI, the runtime handles the copy, and the catch handler is
+   // responsible for destruction.
+   VarDecl *CatchParam = S->getExceptionDecl();
+@@ -4032,8 +4048,29 @@
+   if (IsReference)
+     Flags |= 8;
+ 
+-  return CatchTypeInfo{getAddrOfRTTIDescriptor(Type)->stripPointerCasts(),
+-                       Flags};
++  llvm::Constant *Descriptor =
++      getAddrOfRTTIDescriptor(Type)->stripPointerCasts();
++  if (usesStxExceptions(CGM.getTarget().getTriple())) {
++    // A landing pad's clause is one constant, so the qualifiers travel with
++    // the descriptor: { flags, image-relative TypeDescriptor }.
++    std::string Name =
++        ("__stx_catch." + llvm::Twine(Flags) + "." + Descriptor->getName())
++            .str();
++    llvm::GlobalVariable *Clause = CGM.getModule().getNamedGlobal(Name);
++    if (!Clause) {
++      llvm::Constant *Fields[] = {llvm::ConstantInt::get(CGM.IntTy, Flags),
++                                  getImageRelativeConstant(Descriptor)};
++      llvm::Constant *Init =
++          llvm::ConstantStruct::getAnon(CGM.getLLVMContext(), Fields);
++      Clause = new llvm::GlobalVariable(
++          CGM.getModule(), Init->getType(), /*isConstant=*/true,
++          llvm::GlobalValue::LinkOnceODRLinkage, Init, Name);
++      Clause->setSection(".xdata");
++      Clause->setComdat(CGM.getModule().getOrInsertComdat(Name));
++    }
++    return CatchTypeInfo{Clause, 0};
++  }
++  return CatchTypeInfo{Descriptor, Flags};
+ }
+ 
+ /// Gets a TypeDescriptor.  Returns a llvm::Constant * rather than a
+@@ -4513,6 +4550,27 @@
+   const Expr *SubExpr = E->getSubExpr();
+   assert(SubExpr && "SubExpr cannot be null");
+   QualType ThrowType = SubExpr->getType();
++  if (usesStxExceptions(CGM.getTarget().getTriple())) {
++    // The object is built in STXlib's exception record, never on this stack.
++    // ThrowInfo still describes it: its destructor and what may catch it.
++    llvm::FunctionCallee Allocate = CGM.CreateRuntimeFunction(
++        llvm::FunctionType::get(CGM.Int8PtrTy, CGM.SizeTy, /*isVarArg=*/false),
++        "__cxa_allocate_exception");
++    const uint64_t Size =
++        getContext().getTypeSizeInChars(ThrowType).getQuantity();
++    llvm::CallInst *Object = CGF.EmitNounwindRuntimeCall(
++        Allocate, llvm::ConstantInt::get(CGM.SizeTy, Size), "exception");
++    CGF.EmitAnyExprToExn(SubExpr,
++                         Address(Object, CGM.Int8Ty,
++                                 getContext().getExnObjectAlignment()));
++    llvm::FunctionCallee Throw = CGM.CreateRuntimeFunction(
++        llvm::FunctionType::get(CGM.VoidTy, {CGM.Int8PtrTy, CGM.DefaultPtrTy},
++                                /*isVarArg=*/false),
++        "__stx_throw");
++    CGF.EmitNoreturnRuntimeCallOrInvoke(Throw,
++                                        {Object, getThrowInfo(ThrowType)});
++    return;
++  }
+   // The exception object lives on the stack and it's address is passed to the
+   // runtime function.
+   Address AI = CGF.CreateMemTempWithoutCast(ThrowType);

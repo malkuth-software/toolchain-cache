@@ -1,0 +1,27 @@
+Our own, from the speed fixes measured for STX.Build (stx_analysis, branch patches, 19a3bd6, bootstrap/patches/01-pushback.diff). SmallVector: read the size once in trivially copyable push_back.
+
+The element copy is a memcpy that may alias Size, so the size was loaded
+again after it. Read it once into a local and place the element at
+begin() + Count. Same as records/m4-2026-12-23/SmallVector-push_back.h.
+
+The compiler's output is unchanged: only Clang's own speed. Applies after 0013.
+
+diff --git a/llvm/include/llvm/ADT/SmallVector.h b/llvm/include/llvm/ADT/SmallVector.h
+index 134c74b..2dca3e4 100644
+--- a/llvm/include/llvm/ADT/SmallVector.h
++++ b/llvm/include/llvm/ADT/SmallVector.h
+@@ -577,10 +577,11 @@ protected:
+ 
+ public:
+   void push_back(ValueParamT Elt) {
+-    if (LLVM_UNLIKELY(this->size() >= this->capacity()))
++    const size_t Count = this->size();
++    if (LLVM_UNLIKELY(Count >= this->capacity()))
+       return growAndPushBack(Elt);
+-    std::memcpy(reinterpret_cast<void *>(this->end()), &Elt, sizeof(T));
+-    this->set_size(this->size() + 1);
++    std::memcpy(reinterpret_cast<void *>(this->begin() + Count), &Elt, sizeof(T));
++    this->set_size(Count + 1);
+   }
+ 
+   void pop_back() { this->set_size(this->size() - 1); }

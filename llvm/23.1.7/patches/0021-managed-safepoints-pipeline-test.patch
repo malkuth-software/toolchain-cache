@@ -1,0 +1,41 @@
+Our own. A lit test for the built-in ManagedThread safe-point extension
+(extensions/managed_safepoints, built beside LLVM's tree by
+recipe/common.cmake): its passes join the default, pre-link and LTO
+pipelines only under -managed-safepoints-enable, so with the switch off
+every stock pipeline test (Other/new-pm-*-defaults.ll and the rest) sees
+LLVM's own pipeline. Needs the extension built in. Applies after 0020.
+
+diff --git a/llvm/test/Other/stx-managed-safepoints-pipeline.ll b/llvm/test/Other/stx-managed-safepoints-pipeline.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/Other/stx-managed-safepoints-pipeline.ll
+@@ -0,0 +1,29 @@
++; The built-in safe-point passes (extensions/managed_safepoints) join a
++; pipeline only under -managed-safepoints-enable: with it off, the default,
++; pre-link and LTO pipelines are LLVM's own. With it on, a unit's pipeline
++; starts by tagging and ends by instrumenting; an LTO backend instruments.
++; RUN: opt -disable-output -print-pipeline-passes -passes='default<O0>' %s | FileCheck %s --check-prefix=OFF
++; RUN: opt -disable-output -print-pipeline-passes -passes='default<O2>' %s | FileCheck %s --check-prefix=OFF
++; RUN: opt -disable-output -print-pipeline-passes -passes='thinlto-pre-link<O2>' %s | FileCheck %s --check-prefix=OFF
++; RUN: opt -disable-output -print-pipeline-passes -passes='lto-pre-link<O2>' %s | FileCheck %s --check-prefix=OFF
++; RUN: opt -disable-output -print-pipeline-passes -passes='thinlto<O2>' %s | FileCheck %s --check-prefix=OFF
++; RUN: opt -disable-output -print-pipeline-passes -passes='lto<O2>' %s | FileCheck %s --check-prefix=OFF
++; RUN: opt -managed-safepoints-enable -disable-output -print-pipeline-passes -passes='default<O0>' %s | FileCheck %s --check-prefix=UNIT
++; RUN: opt -managed-safepoints-enable -disable-output -print-pipeline-passes -passes='default<O2>' %s | FileCheck %s --check-prefix=UNIT
++; RUN: opt -managed-safepoints-enable -disable-output -print-pipeline-passes -passes='thinlto-pre-link<O2>' %s | FileCheck %s --check-prefix=UNIT
++; RUN: opt -managed-safepoints-enable -disable-output -print-pipeline-passes -passes='lto-pre-link<O2>' %s | FileCheck %s --check-prefix=UNIT
++; RUN: opt -managed-safepoints-enable -disable-output -print-pipeline-passes -passes='thinlto<O2>' %s | FileCheck %s --check-prefix=BACKEND
++; RUN: opt -managed-safepoints-enable -disable-output -print-pipeline-passes -passes='lto<O2>' %s | FileCheck %s --check-prefix=BACKEND
++
++; OFF-NOT: stxlib
++
++; UNIT: stxlib-managed-boundaries
++; UNIT-SAME: stxlib-managed-safepoints
++
++; BACKEND-NOT: stxlib-managed-boundaries
++; BACKEND: stxlib-managed-safepoints
++; BACKEND-NOT: stxlib-managed-boundaries
++
++define void @f() {
++  ret void
++}

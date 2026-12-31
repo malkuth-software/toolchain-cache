@@ -2,8 +2,9 @@
 """The patch-set digest of llvm-<release>-gf<N>, and a check of SHA256SUMS against the files.
 
 The digest names the toolchain: SHA-256 over the source tarball's SHA-256,
-every patch file's SHA-256 in series.toml order and every recipe file's
-SHA-256 (by name; the tests left out). Every host package of one cut carries the same digest
+every patch file's SHA-256 in series.toml order, every recipe file's
+SHA-256 (by name; the tests left out) and every file of extensions/ (the
+code built in beside LLVM's tree), by path. Every host package of one cut carries the same digest
 (compiler_identity.py puts release + digest into the compiler identity, so
 a new patch set starts new compiler caches everywhere).
 
@@ -53,10 +54,21 @@ def check() -> list[str]:
             problems.append(f'{name}: listed in series.toml but missing')
         elif table.get(name) != sha256_of(path):
             problems.append(f'{name}: SHA-256 differs from SHA256SUMS')
+    for name in extension_files():
+        if table.get(name) != sha256_of(SERIES_DIR / name):
+            problems.append(f'{name}: SHA-256 differs from SHA256SUMS, or SHA256SUMS does not list it')
     on_disk: set[str] = {'patches/' + path.name for path in (SERIES_DIR / 'patches').glob('*.patch')}
     for name in sorted(on_disk - set(listed)):
         problems.append(f'{name}: a patch file series.toml does not list')
     return problems
+
+
+def extension_files() -> list[str]:
+    """Every file of the extensions built into the toolchain (extensions/), relative to the series."""
+    root: Path = SERIES_DIR / 'extensions'
+    if not root.is_dir():
+        return []
+    return sorted(str(path.relative_to(SERIES_DIR)) for path in root.rglob('*') if path.is_file())
 
 
 def digest() -> str:
@@ -67,6 +79,8 @@ def digest() -> str:
     for path in sorted(HERE.iterdir()):
         if path.is_file() and path.suffix in ('.cmake', '.sh', '.py') and not path.name.startswith('test_'):
             lines.append('recipe ' + path.name + ' ' + sha256_of(path))
+    for name in extension_files():
+        lines.append('extension ' + name + ' ' + sha256_of(SERIES_DIR / name))
     return hashlib.sha256(('\n'.join(lines) + '\n').encode('utf-8')).hexdigest()
 
 
